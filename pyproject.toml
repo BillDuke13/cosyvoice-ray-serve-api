@@ -1,93 +1,104 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
 [project]
 name = "cosyvoice-ray-serve-api"
-version = "0.3.0"
-description = "Ray Serve HTTP API for CosyVoice3 text-to-speech inference."
+version = "1.0.0"
+description = "Production Ray Serve OpenAI-compatible & bidirectional streaming HTTP/WebSocket API for CosyVoice 3.0."
 readme = "README.md"
-requires-python = "==3.11.*"
+license = "Apache-2.0"
+requires-python = ">=3.14,<3.15"
 
 dependencies = [
-    # Serving layer
-    "ray[serve]",
-    "fastapi",
-    "uvicorn",
-    "pydantic>=2.9,<3",
-    "python-multipart",
-    # Inference core (Linux CUDA 13.2 wheels come from pytorch-cu132 below)
-    "torch",
-    "torchaudio",
-    "torchcodec",
-    "numpy>=2",
-    "scipy",
-    "librosa>=0.11.0",
-    "soundfile",
-    # Pinned to 4.51.3 to avoid Qwen2 autoregressive attention-mask regressions in
-    # transformers >=4.53/5.x (FunAudioLLM/CosyVoice #1886, #1953) while keeping
-    # vendored cosyvoice/ read-only.
-    "transformers==4.51.3",
-    "diffusers",
-    "x-transformers",
-    "matcha-tts",
-    "hyperpyyaml",
-    "omegaconf",
-    "hydra-core",
-    "conformer",
-    "inflect",
-    "wetext",
-    "openai-whisper",
-    "onnx",
-    "modelscope",
-    "onnxruntime-gpu; sys_platform == 'linux'",
-    "onnxruntime; sys_platform != 'linux'",
-    # Explicit direct imports used by vendored cosyvoice/
-    "einops",
-    "tiktoken",
-    "tqdm",
-    "packaging",
+    # Serving & Web
+    "ray[serve]>=2.61.0",
+    "fastapi>=0.168.0",
+    "uvicorn[standard]>=0.58.0",
+    "websockets>=17.4",
+    "pydantic>=2.14.0,<3",
+    "pydantic-settings>=2.16.0",
+    "python-multipart>=0.0.20",
+    "orjson>=3.13.0",
+    # Observability
+    "structlog>=26.1.0",
+    "prometheus-client>=0.27.0",
+    # CosyVoice 3.0 Pure-Inference Core (Linux CUDA 13.5 torch wheels come from pytorch-cu135)
+    "torch>=2.16.0",
+    "transformers>=5.27.0,<6",
+    "huggingface-hub>=2.8.0,<3",
+    "modelscope>=1.40.0",
+    "onnxruntime-gpu>=1.32.0; sys_platform == 'linux'",
+    "onnxruntime>=1.32.0; sys_platform != 'linux'",
+    "numpy>=2.4.0",
+    "scipy>=1.18.0",
+    "librosa>=1.1.0",
+    "soxr>=1.2.0",
+    "soundfile>=0.14.0",
+    "av>=19.1.0",
+    "einops>=0.8.2",
+    "wetext>=0.2.1",
+    "inflect>=7.6.0",
+    "regex>=2026.12.0",
+    "filelock>=4.7.0",
+    "pyyaml>=6.0.2",
 ]
+
+[project.scripts]
+cosyvoice-serve = "cosyvoice_api.cli:main"
 
 [dependency-groups]
 dev = [
-    "httpx2",
-    "pytest",
-    "ruff",
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+    "mypy>=2.5.0",
+    "types-PyYAML>=6.0.12",
 ]
 
-[tool.uv]
-package = false
-
-# Trim matcha-tts 0.0.7.2 metadata to the modules imported at inference time by
-# vendored cosyvoice/ so uv does not pull gradio 3.x, optuna, seaborn, or numpy<2.
-[[tool.uv.dependency-metadata]]
-name = "matcha-tts"
-version = "0.0.7.2"
-requires-dist = ["torch", "einops", "numpy", "lightning", "gdown", "matplotlib", "wget", "rich"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/cosyvoice_api"]
 
 [[tool.uv.index]]
-name = "pytorch-cu132"
-url = "https://download.pytorch.org/whl/cu132"
+name = "pytorch-cu135"
+url = "https://download.pytorch.org/whl/cu135"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
-torchaudio = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
-torchcodec = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
+torch = [{ index = "pytorch-cu135", marker = "sys_platform == 'linux'" }]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py314"
 line-length = 100
+src = ["src", "."]
 extend-exclude = [
-    "cosyvoice",
     "pretrained_models",
     "tmp",
     "logs",
+    "data",
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
+# Multilingual Chinese/English TTS intentionally contains fullwidth punctuation literals.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["cosyvoice_api", "tests"]
 
 [tool.ruff.format]
 quote-style = "double"
 
+[tool.mypy]
+python_version = "3.14"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+warn_unused_ignores = true
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

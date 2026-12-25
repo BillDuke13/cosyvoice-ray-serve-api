@@ -172,6 +172,7 @@ cython_debug/
 
 # Runtime artifacts
 pretrained_models/
+data/
 logs/
 tmp/
 .ruff_cache/

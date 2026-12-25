@@ -1,0 +1,102 @@
+"""Tests for bidirectional real-time WebSocket route WS /v1/audio/speech/stream."""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from cosyvoice_api.api.app import create_fastapi_app
+from cosyvoice_api.serve.client import LocalWorkerClient
+from tests.conftest import FakeEngine, make_test_settings
+
+
+def test_websocket_bistream_binary_and_base64_modes(tmp_path: Path) -> None:
+    settings = make_test_settings(tmp_path)
+    engine = FakeEngine()
+    client = TestClient(create_fastapi_app(worker=LocalWorkerClient(engine), settings=settings))
+
+    # 1. Binary PCM mode
+    with client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "voice": "qwen",
+                "response_format": "pcm",
+                "encoding": "binary",
+            }
+        )
+        started = ws.receive_json()
+        assert started["type"] == "session.started"
+        assert started["sample_rate"] == 24000
+
+        ws.send_json({"type": "text.delta", "text": "Hello, "})
+        ws.send_json({"type": "text.delta", "text": "streaming world!"})
+        ws.send_json({"type": "text.done"})
+
+        binary_chunks: list[bytes] = []
+        done_event = None
+        while True:
+            msg = ws.receive()
+            if "bytes" in msg and msg["bytes"] is not None:
+                binary_chunks.append(msg["bytes"])
+            elif "text" in msg and msg["text"] is not None:
+                import json
+
+                payload = json.loads(msg["text"])
+                if payload["type"] == "session.done":
+                    done_event = payload
+                    break
+
+        assert len(binary_chunks) >= 2
+        assert sum(len(c) for c in binary_chunks) > 0
+        assert done_event is not None
+        assert done_event["metrics"]["audio_duration_s"] > 0
+        assert engine.bistream_texts[-1] == ["Hello, ", "streaming world!"]
+
+    # 2. Base64 MP3 mode
+    with client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "voice": "qwen",
+                "response_format": "mp3",
+                "encoding": "base64",
+            }
+        )
+        assert ws.receive_json()["type"] == "session.started"
+        ws.send_json({"type": "text.delta", "text": "Part one."})
+        ws.send_json({"type": "text.delta", "text": "Part two."})
+        ws.send_json({"type": "text.done"})
+
+        audio_b64_parts: list[bytes] = []
+        while True:
+            event = ws.receive_json()
+            if event["type"] == "audio.delta":
+                audio_b64_parts.append(base64.b64decode(event["audio"]))
+            elif event["type"] == "session.done":
+                break
+        assert len(b"".join(audio_b64_parts)) > 100
+
+
+def test_websocket_auth_rejection_and_invalid_start_frame(tmp_path: Path) -> None:
+    settings = make_test_settings(tmp_path, api_keys="ws-secret")
+    engine = FakeEngine()
+    client = TestClient(create_fastapi_app(worker=LocalWorkerClient(engine), settings=settings))
+
+    with (
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        client.websocket_connect("/v1/audio/speech/stream"),
+    ):
+        pass
+    assert exc_info.value.code == 4401
+
+    # Valid query param auth + invalid voice sends structured error frame
+    with client.websocket_connect("/v1/audio/speech/stream?api_key=ws-secret") as ws:
+        ws.send_json({"type": "session.start", "voice": "missing_voice"})
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert "not found" in err["error"]["message"].lower()

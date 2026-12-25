@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Container entrypoint: starts a single-node Ray head and runs cosyvoice_api.
+# Container entrypoint: starts a single-node Ray head and runs the CosyVoice 3.0 Ray Serve API.
+# Set SERVE_CONFIG_PATH=/app/serve_config.yaml to deploy declaratively via `serve deploy`.
 set -euo pipefail
 
 RAY_PID=""
@@ -8,7 +9,7 @@ API_PID=""
 log() {
     local level="$1"
     shift
-    printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$level" "$*"
+    printf '[%s] [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$level" "$*"
 }
 
 detect_memory_bytes() {
@@ -105,10 +106,31 @@ start_ray() {
 }
 
 start_api() {
-    log INFO "Starting CosyVoice Ray Serve API"
+    if [ -n "${SERVE_CONFIG_PATH:-}" ]; then
+        local dash_timeout=30
+        local dash_elapsed=0
+        log INFO "Waiting for Ray dashboard HTTP endpoint before serve deploy"
+        while ! curl -fsS http://127.0.0.1:8265/api/version >/dev/null 2>&1; do
+            if ! kill -0 "$RAY_PID" 2>/dev/null; then
+                log ERROR "Ray head process exited before dashboard became ready"
+                exit 1
+            fi
+            if [ "$dash_elapsed" -ge "$dash_timeout" ]; then
+                log ERROR "Ray dashboard failed to respond within ${dash_timeout}s"
+                exit 1
+            fi
+            sleep 1
+            dash_elapsed=$((dash_elapsed + 1))
+        done
+        log INFO "Deploying Ray Serve config: ${SERVE_CONFIG_PATH}"
+        serve deploy "$SERVE_CONFIG_PATH"
+        wait "$RAY_PID"
+        return 0
+    fi
 
+    log INFO "Starting CosyVoice 3.0 Ray Serve API (cosyvoice-serve)"
     # Keep bash as PID 1 so SIGTERM/SIGINT runs cleanup() cleanly on docker stop.
-    python -m cosyvoice_api &
+    cosyvoice-serve &
     API_PID=$!
     wait "$API_PID"
 }

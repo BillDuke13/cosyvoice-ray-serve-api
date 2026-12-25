@@ -1,70 +1,51 @@
-# Architecture
+# Architecture (v1.0.0)
 
-## Module Responsibilities
+## Design Overview
 
-First-party code lives under `cosyvoice_api/` with explicit boundaries:
-
-| Module | Responsibility |
-| --- | --- |
-| `cosyvoice_api/config.py` | Immutable `Settings` and `DeploymentSettings` loaded from environment variables, fixed sample-rate constants, idempotent logging setup, and `assets/voices/` paths. No filesystem side effects on import. |
-| `cosyvoice_api/prompts.py` | Pure CosyVoice3 `<|endofprompt|>` prompt/instruction formatters and speech-rate validation. |
-| `cosyvoice_api/audio.py` | Tensor validation and peak normalization, hardened FFmpeg reference resampling (16 kHz mono WAV, capped at 30 s), soundfile + FFmpeg LAME MP3 encoding via `asyncio.to_thread`, and lock-protected `VoicePromptCache` for static built-in voices. |
-| `cosyvoice_api/engine.py` | CUDA setup, Ray GPU ordinal mapping, `FileLock`-guarded ModelScope download, lazy `AutoModel` import/initialization with `fp16=False` retry, chunk iteration, and resource release. |
-| `cosyvoice_api/http_utils.py` | Request JSON/multipart parsing, bounded upload streaming (`MAX_REFERENCE_AUDIO_BYTES`), CORS setup, Ray runtime ID lookup, and `TempPathGuard` cleanup finalizers. |
-| `cosyvoice_api/service.py` | `CosyVoiceHandlers` (FastAPI route logic, per-replica inference serialization offloaded from the event loop, response streaming, `reconfigure()`) and `create_asgi_app()` for standalone ASGI/unit testing. |
-| `cosyvoice_api/deployment.py` | FastAPI `http_app`, `@serve.deployment(name="CosyVoiceAPI")`, `@serve.ingress(http_app)`, and the bound `app` object resolved by `serve run cosyvoice_api:app`. |
-| `cosyvoice_api/__main__.py` | Local CLI runner (`python -m cosyvoice_api`) that applies CUDA env defaults before importing PyTorch, configures logging, handles `SIGTERM`/`SIGINT`, and runs Ray Serve. |
-
-The vendored `cosyvoice/` directory is upstream CosyVoice (`074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc`) and is treated as read-only. Because `cosyvoice/llm/llm.py` uses `Qwen2Encoder.forward_one_step` with a static mask slice that regresses under `transformers >= 4.53 / 5.x` (upstream issues `#1886`, `#1953`), `pyproject.toml` pins `transformers==4.51.3` rather than patching vendored code.
-
-## Request Flow
+`cosyvoice-ray-serve-api` v1.0.0 separates HTTP/WebSocket handling, audio transcoding, model orchestration, and neural network execution into clean, strictly-typed layers under `src/cosyvoice_api/`:
 
 ```mermaid
 flowchart LR
-    Client --> Deployment["deployment.py\nFastAPI + @serve.ingress"]
-    Deployment --> Service["service.py\nCosyVoiceHandlers"]
-    Service --> Prompts["prompts.py\nFormat & validate"]
-    Service --> Audio["audio.py\nNormalize & MP3 encode"]
-    Service --> Engine["engine.py\nCosyVoiceEngine"]
-    Engine --> CosyVoice["cosyvoice/\nAutoModel (CosyVoice3)"]
+    Client["Client (OpenAI SDK / HTTP / WS)"] --> Ingress["CosyVoiceIngress (CPU)\nRay Serve Late-Bound @serve.ingress()\nFastAPI + Auth + VoiceStore + PyAV Codec"]
+    Ingress -- "DeploymentHandle.options(stream=True)" --> Worker["CosyVoiceWorker (GPU / CPU)\nAutoscaling + Scale-to-Zero + check_health()"]
+    Ingress -. "ray.util.queue.Queue\n(Bi-streaming Text Deltas)" .-> Worker
+    Worker --> Engine["CosyVoice3Engine (TTSEngine Protocol)\nLRU SpeakerConditioningCache + Dual-Hub Loader"]
+    Engine --> Pipeline["CosyVoice3Pipeline (models/cosyvoice3/)\nEvent-Driven Condition Signaling + BF16/FP16 + torch.compile"]
 ```
 
-1. FastAPI dispatches the request to the matching `CosyVoiceService` method.
-2. `CosyVoiceHandlers` validates JSON or multipart inputs, parses `speed`, and resolves either a cached built-in voice clip (`VoicePromptCache`) or a request-scoped normalized reference clip.
-3. Plain prompts are wrapped with CosyVoice3's `<|endofprompt|>` marker unless the client already supplied one:
-   - `/tts` and `/cross_lingual_tts`: `You are a helpful assistant.<|endofprompt|>{text}`
-   - `/zero_shot_tts` (`reference_text`): `You are a helpful assistant.<|endofprompt|>{reference_text}`
-   - `/instruct_tts` (`instruction`): `You are a helpful assistant. {instruction}<|endofprompt|>`
-4. `CosyVoiceEngine` runs the mapped `AutoModel` inference method, validating and peak-normalizing each audio tensor chunk.
-5. Blocking `soundfile` WAV writes and FFmpeg LAME MP3 encoding run off the event loop via `asyncio.to_thread`. Streaming requests yield each encoded MP3 chunk; buffered requests concatenate CPU chunks and encode once.
-6. Request-scoped temporary upload and normalized WAV files are removed in `finally` blocks once buffered encoding or streaming finishes.
+## Package Boundaries
 
-## Endpoint-to-Model Mapping
+| Package / Module | Responsibility |
+| --- | --- |
+| `cosyvoice_api.config` | Hierarchical `pydantic-settings` configuration (`ModelSettings`, `AudioSettings`, `IngressSettings`, `WorkerSettings`, `Settings`). |
+| `cosyvoice_api.observability` | `structlog` JSON/console logging, `X-Request-ID` context propagation, and `prometheus_client` telemetry. |
+| `cosyvoice_api.models.cosyvoice3` | First-party, pure-inference CosyVoice 3.0 implementation (`CosyVoice3LM`, `CausalMaskedDiffWithDiT`, `DiT`, `CausalHiFTGenerator`, ONNX S3Tokenizer + CAM++, pure-PyTorch Whisper/Flow/Kaldi feature extractors, vectorized RAS sampling, event-driven pipeline). |
+| `cosyvoice_api.engine` | Pluggable `TTSEngine` protocol, dual-hub `FileLock` downloader (HuggingFace + ModelScope), thread-safe LRU `SpeakerConditioningCache`, and `CosyVoice3Engine`. |
+| `cosyvoice_api.audio` | Zero-temp-file in-memory `PyAV` + `soxr` decoder (with 30s streaming cap) and continuous `StreamingAudioEncoder` supporting `mp3`, `wav`, `pcm`, `opus`, `flac`, and `aac`. |
+| `cosyvoice_api.voices` | `VoiceStore` managing built-in voices (`assets/voices/*.wav`) and custom persistent voices (`data/voices/`) with upfront decode verification and SHA-256 content addressing. |
+| `cosyvoice_api.api` | Strongly-typed Pydantic v2 schemas, optional Bearer auth, OpenAI `/v1/audio/speech` + `/v1/models`, native `/v1/tts/*`, `/v1/voices`, `WS /v1/audio/speech/stream`, and `/v1/{health,ready,config}` + `/metrics`. |
+| `cosyvoice_api.serve` | Decoupled `CosyVoiceIngress` (CPU) and `CosyVoiceWorker` (GPU/CPU) Ray Serve 2.61 deployments, `WorkerClient` abstraction (`RayWorkerClient` & `LocalWorkerClient`), and `build_app()`. |
+| `cosyvoice_api.cli` | `cosyvoice-serve` / `python -m cosyvoice_api` CLI supporting Ray Serve and `--standalone-asgi`. |
 
-| Endpoint | `AutoModel` Method | Key Forwarded Arguments | Prompt Source |
-| --- | --- | --- | --- |
-| `POST /tts` | `inference_cross_lingual` | `tts_text`, `prompt_wav`, `speed` | Built-in clip (`assets/voices/<voice>.wav`) |
-| `POST /zero_shot_tts` | `inference_zero_shot` | `tts_text`, `prompt_text`, `prompt_wav`, `speed` | Uploaded clip + transcript |
-| `POST /cross_lingual_tts` | `inference_cross_lingual` | `tts_text`, `prompt_wav`, `speed` | Uploaded clip |
-| `POST /instruct_tts` | `inference_instruct2` | `tts_text`, `instruct_text`, `prompt_wav`, `speed` | Built-in clip (`assets/voices/<voice>.wav`) |
+## Key Engineering Improvements in First-Party `models/cosyvoice3/`
 
-`AutoModel` inspects `cosyvoice3.yaml` in the model directory and instantiates `CosyVoice3` with `load_trt=False` and `load_vllm=False`.
+1. **Transformers 5.27+ Compatibility (`llm.py`)**:
+   - Replaces upstream `Qwen2Encoder.forward_one_step`'s frozen-width mask (`masks[:, -1, :]`, upstream `#1953`) with a full-width boolean mask sized from `DynamicCache.get_seq_length() + seq_len` plus explicit `cache_position`.
+   - Calls `Qwen2ForCausalLM.model` (`Qwen2Model`) directly instead of `Qwen2ForCausalLM.forward(..., output_hidden_states=True)`, producing bit-identical hidden states while skipping the unused 151,936-vocab text `lm_head` matmul on every speech token step.
+   - Updates `inference_bistream` to use `DynamicCache.get_seq_length()` and dynamically resolve `<|endofprompt|>` token ID from the tokenizer.
+2. **RL Checkpoint Support (`llm.rl.pt`)**:
+   - Defaults to the RL post-trained checkpoint bundled in `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` (`COSYVOICE_LLM_VARIANT=rl`), with seamless switching to `llm.pt` (`base`).
+3. **Zero Legacy Dependency Baggage (`dit.py`, `flow.py`, `features.py`, `hift.py`)**:
+   - Eliminates `matcha-tts`, `torchaudio`, `torchcodec`, `openai-whisper`, `diffusers`, `x-transformers`, `hyperpyyaml`, `omegaconf`, `hydra-core`, `conformer`, and `tiktoken`.
+   - Implements exact interleaved partial `RotaryEmbedding` (preserving `rotary_embed.inv_freq` checkpoint parity), pure-PyTorch Whisper 128-mel, Flow 80-mel, and Kaldi 80-bin Fbank feature extractors.
+   - Pins `CausalConvRNNF0Predictor` to `torch.float64` once at load time for causal streaming stability without per-request casts.
+4. **Event-Driven Streaming & Modern Precision (`pipeline.py`, `sampling.py`)**:
+   - Replaces `time.sleep(0.1)` busy-wait loops with `threading.Condition` notifications between LLM token generation and Flow+HiFT vocoding.
+   - Vectorizes `nucleus_sampling` / `ras_sampling` via `torch.topk` + `torch.cumsum` on device.
+   - Uses `torch.amp.autocast("cuda", dtype=...)` defaulting to **BF16** on Ampere+/Hopper/Blackwell (compute capability ≥ 8.0), **FP16** on Turing, and **FP32** on CPU.
 
-## Audio Pipeline
+## Decoupled Ray Serve 2.61 Execution Model
 
-| Constant | Value | Purpose |
-| --- | --- | --- |
-| `SAMPLE_RATE` | `24000` | CosyVoice3 synthesis output rate |
-| `REFERENCE_AUDIO_SAMPLE_RATE` | `16000` | Normalized mono WAV input rate for prompt clips |
-
-- **Reference normalization**: FFmpeg converts prompt audio to 16 kHz mono `pcm_s16le` WAV.
-- **MP3 encoding**: `soundfile` writes `PCM_16` WAV (avoiding `torchaudio >= 2.9` TorchCodec ignoring encoding arguments), then FFmpeg encodes with `libmp3lame` at `-qscale:a 2`.
-- **Caching vs. temporary files**: Built-in voice prompts are cached by `(voice_type, mtime)` in `VoicePromptCache` and cleared on shutdown. Uploaded reference clips are never retained in the cache; their raw and normalized files are deleted after each request completes.
-
-## Replica Lifecycle
-
-1. `@serve.deployment` configures autoscaling, concurrency caps, health checks, graceful shutdown, and `num_gpus` from environment variables at deployment definition time.
-2. Each replica constructs `CosyVoiceEngine`, maps its Ray-assigned GPU (`ray.get_gpu_ids()`) to the actor's local PyTorch CUDA ordinal (or `cpu` when no GPU is assigned), downloads missing weights from ModelScope under an inter-process `FileLock`, and loads `AutoModel` with `fp16=True` on CUDA (retrying `fp16=False` on CUDA init failure).
-3. Model synthesis and streaming chunk generation run on worker threads serialized per replica (`asyncio.Lock`) so the event loop remains responsive to `/health` probes while protecting vendored `CosyVoice3Model`'s non-reentrant CUDA stream context.
-4. `reconfigure(config)` applies runtime `user_config` updates from `serve.update_config()`, validating `default_voice` against registered `voice_prompts` before switching.
-5. `__del__` / `cleanup()` releases the model, clears CUDA cache, and deletes cached/retired built-in voice prompt WAVs on replica shutdown.
+- **`CosyVoiceIngress` (CPU, `num_gpus=0`)**: Uses Ray Serve 2.61's late-bound `@serve.ingress()` + `__serve_build_asgi_app__`, avoiding cloudpickle serialization of FastAPI/Pydantic objects at import time. Handles HTTP/WS I/O, auth, upload bounds, voice registry, and PyAV audio transcoding without occupying GPU concurrency slots.
+- **`CosyVoiceWorker` (GPU/CPU)**: Scales independently from Ingress (`WORKER_MIN_REPLICAS=0` enables GPU scale-to-zero with `WORKER_DOWNSCALE_TO_ZERO_DELAY_S`). Streams float32 PCM chunks back over `DeploymentHandle.options(stream=True)` and accepts bidirectional text deltas over a bounded `ray.util.queue.Queue`.
+- **Speaker Conditioning LRU Cache**: Worker replicas cache `(speech_token, speech_feat, speaker_embedding)` keyed by `(voice_id, content_sha256)`, avoiding repeated ONNX + DSP passes for built-in, registered, and repeated reference clips.

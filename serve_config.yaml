@@ -1,0 +1,65 @@
+# Declarative Ray Serve 2.61 configuration for production clusters and KubeRay RayService.
+# Deploy with:
+#   uv run serve deploy serve_config.yaml
+
+proxy_location: EveryNode
+
+http_options:
+  host: 0.0.0.0
+  port: 8000
+  keep_alive_timeout_s: 30
+
+grpc_options:
+  port: 9000
+
+logging_config:
+  encoding: JSON
+  log_level: INFO
+
+applications:
+  - name: cosyvoice_serve_app
+    route_prefix: /
+    import_path: cosyvoice_api:app
+    runtime_env:
+      env_vars:
+        COSYVOICE_MODEL_ID: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
+        COSYVOICE_MODEL_SOURCE: "auto"
+        COSYVOICE_LLM_VARIANT: "rl"
+        COSYVOICE_PRECISION: "auto"
+        COSYVOICE_COMPILE_MODE: "none"
+        LOG_FORMAT: "json"
+    deployments:
+      - name: CosyVoiceIngress
+        autoscaling_config:
+          min_replicas: 1
+          initial_replicas: 1
+          max_replicas: 4
+          target_ongoing_requests: 32
+        max_ongoing_requests: 64
+        ray_actor_options:
+          num_cpus: 1.0
+          num_gpus: 0
+
+      - name: CosyVoiceWorker
+        # Set min_replicas: 0 and downscale_to_zero_delay_s (e.g. 600) to enable GPU scale-to-zero.
+        autoscaling_config:
+          min_replicas: 1
+          initial_replicas: 1
+          max_replicas: 4
+          target_ongoing_requests: 2
+          look_back_period_s: 30.0
+          upscale_delay_s: 10.0
+          downscale_delay_s: 300.0
+        max_ongoing_requests: 4
+        max_queued_requests: 20
+        health_check_period_s: 15.0
+        health_check_timeout_s: 30.0
+        graceful_shutdown_timeout_s: 60.0
+        graceful_shutdown_wait_loop_s: 5.0
+        ray_actor_options:
+          num_cpus: 2.0
+          num_gpus: 1.0
+        user_config:
+          default_voice: "qwen"
+          speaker_cache_size: 64
+          llm_variant: "rl"
