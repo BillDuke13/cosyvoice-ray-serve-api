@@ -180,3 +180,31 @@ def test_websocket_empty_cors_same_origin_and_redacted_validation_error(tmp_path
         assert ws.receive_json()["type"] == "session.started"
         ws.send_json({"type": "text.done"})
         assert ws.receive_json()["type"] == "session.done"
+
+    # Malformed IPv6 Origin and scheme-less Origin must return 4403 (never 500 ValueError)
+    for bad_origin in ("http://[invalid", "//testserver", "javascript://testserver"):
+        with (
+            pytest.raises(WebSocketDisconnect) as bad_exc,
+            client.websocket_connect(
+                "/v1/audio/speech/stream",
+                headers={"Origin": bad_origin},
+            ),
+        ):
+            pass
+        assert bad_exc.value.code == 4403
+
+    # Direct wss:// upgrade rejects downgraded http:// Origin while allowing https:// Origin
+    from types import SimpleNamespace
+
+    from cosyvoice_api.api.auth import verify_websocket_origin
+
+    wss_http_origin = SimpleNamespace(
+        headers={"origin": "http://api.example", "host": "api.example"},
+        url=SimpleNamespace(scheme="wss"),
+    )
+    wss_https_origin = SimpleNamespace(
+        headers={"origin": "https://api.example", "host": "api.example"},
+        url=SimpleNamespace(scheme="wss"),
+    )
+    assert verify_websocket_origin(wss_http_origin, []) is False  # type: ignore[arg-type]
+    assert verify_websocket_origin(wss_https_origin, []) is True  # type: ignore[arg-type]

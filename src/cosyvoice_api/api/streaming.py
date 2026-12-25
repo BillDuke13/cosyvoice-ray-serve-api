@@ -7,12 +7,14 @@ import base64
 import contextlib
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 import numpy as np
 import orjson
 import structlog
 from fastapi import HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from cosyvoice_api.audio.decoder import (
     AudioPayloadTooLargeError,
@@ -103,6 +105,43 @@ def make_inline_reference(
     )
 
 
+async def _close_async_iter(iterator: Any) -> None:
+    """Best-effort close for an async generator / iterator without masking upstream errors."""
+    aclose = getattr(iterator, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception):
+            await aclose()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse that explicitly closes body_iterator and upstream iterator on exit.
+
+    Starlette's ``StreamingResponse.stream_response()`` exits on mid-send client disconnect
+    without calling ``await self.body_iterator.aclose()``, which otherwise leaves async
+    generators (and worker locks / GPU synthesis / encoders / Prometheus gauges) suspended.
+    """
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        upstream_iter: Any,
+        media_type: str,
+        headers: dict[str, str],
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._upstream_iter = upstream_iter
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await _close_async_iter(self.body_iterator)
+            finally:
+                await _close_async_iter(self._upstream_iter)
+
+
 def _format_sse_event(event: str, payload: dict[str, object]) -> bytes:
     data = orjson.dumps(payload).decode("utf-8")
     return f"event: {event}\ndata: {data}\n\n".encode()
@@ -124,8 +163,9 @@ async def build_synthesis_http_response(
     if not effective_stream:
         chunks: list[np.ndarray] = []
         sample_rate = settings.audio.sample_rate
+        buf_iter = worker.synthesize_stream(request).__aiter__()
         try:
-            async for chunk in worker.synthesize_stream(request):
+            async for chunk in buf_iter:
                 sample_rate = chunk.sample_rate
                 chunks.append(chunk.samples)
         except Exception as exc:
@@ -141,6 +181,8 @@ async def build_synthesis_http_response(
                     error=str(exc),
                 )
             raise HTTPException(status_code=status_code, detail=detail) from None
+        finally:
+            await _close_async_iter(buf_iter)
 
         if not chunks:
             REQUESTS_TOTAL.labels(
@@ -211,13 +253,13 @@ async def build_synthesis_http_response(
     try:
         first_chunk = await chunk_iter.__anext__()
     except StopAsyncIteration:
+        await _close_async_iter(chunk_iter)
         REQUESTS_TOTAL.labels(endpoint_label, request.mode.value, audio_format.value, "500").inc()
         raise HTTPException(status_code=500, detail="Synthesis produced no audio output.") from None
-    except Exception as exc:
-        with contextlib.suppress(Exception):
-            aclose = getattr(chunk_iter, "aclose", None)
-            if callable(aclose):
-                await aclose()
+    except BaseException as exc:
+        await _close_async_iter(chunk_iter)
+        if not isinstance(exc, Exception):
+            raise
         status_code, detail, _ = classify_worker_error(exc)
         REQUESTS_TOTAL.labels(
             endpoint_label, request.mode.value, audio_format.value, str(status_code)
@@ -242,12 +284,6 @@ async def build_synthesis_http_response(
         first_chunk_logged = False
         status_label = "200"
 
-        async def _iter_all() -> AsyncIterator[AudioChunk]:
-            assert first_chunk is not None
-            yield first_chunk
-            async for next_chunk in chunk_iter:
-                yield next_chunk
-
         try:
             encoder = StreamingAudioEncoder(
                 audio_format,
@@ -257,7 +293,10 @@ async def build_synthesis_http_response(
                 opus_bitrate=settings.audio.opus_bitrate,
                 aac_bitrate=settings.audio.aac_bitrate,
             )
-            async for chunk in _iter_all():
+            next_chunk: AudioChunk | None = first_chunk
+            while next_chunk is not None:
+                chunk = next_chunk
+                next_chunk = None
                 sample_rate = chunk.sample_rate
                 encoded_part = await asyncio.to_thread(encoder.encode_chunk, chunk.samples)
                 total_samples += int(chunk.samples.size)
@@ -279,6 +318,11 @@ async def build_synthesis_http_response(
                         )
                     else:
                         yield encoded_part
+
+                try:
+                    next_chunk = await chunk_iter.__anext__()
+                except StopAsyncIteration:
+                    break
 
             tail = await asyncio.to_thread(encoder.finalize)
             if tail:
@@ -306,7 +350,7 @@ async def build_synthesis_http_response(
                         },
                     },
                 )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError, GeneratorExit:
             status_label = "499"
             raise
         except Exception as exc:
@@ -324,10 +368,7 @@ async def build_synthesis_http_response(
             try:
                 if encoder is not None:
                     encoder.close()
-                with contextlib.suppress(Exception):
-                    aclose = getattr(chunk_iter, "aclose", None)
-                    if callable(aclose):
-                        await aclose()
+                await _close_async_iter(chunk_iter)
             finally:
                 ACTIVE_STREAMS.dec()
                 elapsed = time.perf_counter() - started
@@ -345,8 +386,9 @@ async def build_synthesis_http_response(
     media_type = (
         "text/event-stream" if stream_format == StreamFormat.SSE else audio_format.media_type
     )
-    return StreamingResponse(
+    return _ClosingStreamingResponse(
         _stream_bytes(),
+        upstream_iter=chunk_iter,
         media_type=media_type,
         headers={
             "Cache-Control": "no-cache",

@@ -453,3 +453,143 @@ def test_offline_gpu_actor_options_settings_overrides_and_bistream_slow_yield(
         assert slow_engine.bistream_texts[-1] == ["First ", "Second"]
 
     asyncio.run(_run_slow())
+
+
+def test_bistream_full_queue_backpressure_and_remote_init_error_cleanup(tmp_path: Path) -> None:
+    """Full-queue bursts preserve all deltas + EOF; remote() errors still shut down RayQueue."""
+    import time
+
+    from cosyvoice_api.engine.protocol import AudioChunk
+    from tests.conftest import make_sine_wave
+
+    ref = ReferenceAudioPayload(
+        raw_bytes=make_wav_bytes(duration_s=0.3),
+        content_sha256="deadbeef",
+        voice_id="qwen",
+    )
+    req = SynthesisRequest(
+        mode=SynthesisMode.BISTREAM,
+        reference=ref,
+        prompt_text="You are a helpful assistant.<|endofprompt|>",
+        stream=True,
+    )
+
+    # 1. LocalWorkerClient.bistream: 64 deltas (full queue) with >1.0s initial consumer delay
+    class _DelayedStartEngine(FakeEngine):
+        def stream_bistream(self, request: Any, text_chunks: Any, *, stop_event: Any = None) -> Any:
+            time.sleep(1.1)
+            yield from super().stream_bistream(request, text_chunks, stop_event=stop_event)
+
+    local_engine = _DelayedStartEngine()
+    local_client = LocalWorkerClient(local_engine)
+
+    async def _burst_64() -> Any:
+        for i in range(64):
+            yield f"d{i} "
+
+    async def _run_local() -> list[AudioChunk]:
+        return [c async for c in local_client.bistream(req, _burst_64())]
+
+    local_chunks = asyncio.run(_run_local())
+    assert len(local_chunks) == 64
+    assert len(local_engine.bistream_texts[-1]) == 64
+    assert local_engine.bistream_texts[-1][0] == "d0 "
+    assert local_engine.bistream_texts[-1][-1] == "d63 "
+
+    # 2. RayWorkerClient.bistream: 66 deltas + >0.6s consumer delay still delivers None EOF sentinel
+    class _BoundedFakeRayQueue:
+        def __init__(
+            self, *, maxsize: int = 0, actor_options: dict[str, Any] | None = None
+        ) -> None:
+            self._q: asyncio.Queue[Any] = asyncio.Queue(maxsize=maxsize)
+            self.shutdown_force: bool | None = None
+            self.saw_eof = False
+
+        async def put_async(self, item: Any) -> None:
+            await self._q.put(item)
+            if item is None:
+                self.saw_eof = True
+
+        async def get_async(self) -> Any:
+            return await self._q.get()
+
+        def shutdown(self, *, force: bool = False) -> None:
+            self.shutdown_force = force
+
+    created_q: list[_BoundedFakeRayQueue] = []
+
+    def _make_q(*, maxsize: int = 0, actor_options: dict[str, Any] | None = None) -> Any:
+        q = _BoundedFakeRayQueue(maxsize=maxsize, actor_options=actor_options)
+        created_q.append(q)
+        return q
+
+    received_items: list[str] = []
+
+    class _SlowConsumerHandle:
+        app_name = "cosyvoice_serve_app"
+
+        def options(self, *, stream: bool = False) -> Any:
+            class _Stream:
+                class _Bistream:
+                    def remote(self, _req: Any, rq: _BoundedFakeRayQueue) -> Any:
+                        class _Gen:
+                            def cancel(self) -> None:
+                                pass
+
+                            def __aiter__(self) -> Any:
+                                return self._iter()
+
+                            async def _iter(self) -> Any:
+                                # Delay > 0.5s (former put_async timeout) while queue is full
+                                await asyncio.sleep(0.6)
+                                while True:
+                                    item = await rq.get_async()
+                                    if item is None:
+                                        break
+                                    received_items.append(item)
+                                yield AudioChunk(
+                                    samples=make_sine_wave(duration_s=0.05, sample_rate=24000),
+                                    sample_rate=24000,
+                                    chunk_index=0,
+                                    is_final=True,
+                                )
+
+                        return _Gen()
+
+                bistream = _Bistream()
+
+            return _Stream()
+
+    async def _burst_64_ray() -> Any:
+        for i in range(64):
+            yield f"r{i}"
+
+    ray_client = RayWorkerClient(_SlowConsumerHandle())
+
+    async def _run_ray() -> list[AudioChunk]:
+        with patch("ray.util.queue.Queue", side_effect=_make_q):
+            return [c async for c in ray_client.bistream(req, _burst_64_ray())]
+
+    ray_chunks = asyncio.run(_run_ray())
+    assert len(ray_chunks) == 1
+    assert len(received_items) == 64
+    assert created_q[-1].saw_eof is True
+    assert created_q[-1].shutdown_force is True
+
+    # 3. RayWorkerClient.bistream: exception from handle.options() still shuts down RayQueue
+    class _BrokenHandle:
+        app_name = "cosyvoice_serve_app"
+
+        def options(self, *, stream: bool = False) -> Any:
+            raise RuntimeError("serve router unavailable")
+
+    broken_client = RayWorkerClient(_BrokenHandle())
+
+    async def _run_broken() -> None:
+        with patch("ray.util.queue.Queue", side_effect=_make_q):
+            async for _ in broken_client.bistream(req, _burst_64_ray()):
+                pass
+
+    with pytest.raises(RuntimeError, match="serve router unavailable"):
+        asyncio.run(_run_broken())
+    assert created_q[-1].shutdown_force is True

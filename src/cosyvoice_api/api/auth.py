@@ -45,7 +45,8 @@ def verify_websocket_origin(websocket: WebSocket, allowed_origins: list[str]) ->
 
     - ``"*"`` allows all origins.
     - Non-empty allowlist requires an explicit match for browser requests sending ``Origin``.
-    - Empty allowlist (``CORS_ALLOW_ORIGINS=""``) enforces same-origin against ``Host``.
+    - Empty allowlist (``CORS_ALLOW_ORIGINS=""``) enforces same-origin against ``Host``
+      (requiring ``http``/``https`` scheme, and ``https`` for direct ``wss://`` upgrades).
     """
     if "*" in allowed_origins:
         return True
@@ -55,7 +56,18 @@ def verify_websocket_origin(websocket: WebSocket, allowed_origins: list[str]) ->
         return True
     if not allowed_origins:
         host = (websocket.headers.get("host") or "").strip().lower()
-        return bool(host) and urlsplit(origin).netloc.lower() == host
+        if not host:
+            return False
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return False
+        if websocket.url.scheme.lower() == "wss" and scheme != "https":
+            return False
+        return parsed.netloc.lower() == host
     return origin in allowed_origins
 
 

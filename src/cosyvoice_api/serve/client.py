@@ -148,22 +148,20 @@ class LocalWorkerClient:
         stop_event = threading.Event()
 
         async def _pump_text() -> None:
+            sentinel_sent = False
             try:
                 async for text_delta in text_chunks:
                     if stop_event.is_set():
-                        break
+                        return
                     await in_queue.put(text_delta)
+                if not stop_event.is_set():
+                    await in_queue.put(None)
+                    sentinel_sent = True
             except asyncio.CancelledError:
                 raise
             finally:
-                # Never block forever in finally if the queue is full during cancellation.
-                if stop_event.is_set():
+                if not sentinel_sent:
                     _drain_and_put_sentinel(in_queue)
-                else:
-                    try:
-                        await asyncio.wait_for(in_queue.put(None), timeout=1.0)
-                    except TimeoutError:
-                        _drain_and_put_sentinel(in_queue)
 
         def _sync_text_iter() -> Iterator[str]:
             while not stop_event.is_set() and not loop.is_closed():
@@ -207,13 +205,19 @@ class LocalWorkerClient:
                     yield payload
             finally:
                 stop_event.set()
-                pump_task.cancel()
-                _drain_and_put_sentinel(in_queue)
-                while not out_queue.empty():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        out_queue.get_nowait()
-                await asyncio.gather(pump_task, return_exceptions=True)
-                await _await_producer_uninterruptible(producer)
+                try:
+                    if not pump_task.done():
+                        pump_task.cancel()
+                    _drain_and_put_sentinel(in_queue)
+                    while not out_queue.empty():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            out_queue.get_nowait()
+                    done, _ = await asyncio.wait({pump_task}, timeout=1.0)
+                    if pump_task in done and not pump_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            pump_task.exception()
+                finally:
+                    await _await_producer_uninterruptible(producer)
 
 
 class RayWorkerClient:
@@ -393,37 +397,45 @@ class RayWorkerClient:
         # sessions cannot starve CPU slots or deadlock worker autoscaling.
         ray_queue = RayQueue(maxsize=64, actor_options={"num_cpus": 0})
         stop_pumping = asyncio.Event()
+        pump_task: asyncio.Task[None] | None = None
+        response_gen: Any = None
 
         async def _pump_text() -> None:
+            sentinel_sent = False
             try:
                 async for text_delta in text_chunks:
                     if stop_pumping.is_set():
-                        break
+                        return
                     await ray_queue.put_async(text_delta)
+                if not stop_pumping.is_set():
+                    await ray_queue.put_async(None)
+                    sentinel_sent = True
             except asyncio.CancelledError:
                 raise
             finally:
-                if not stop_pumping.is_set():
+                if not sentinel_sent and not stop_pumping.is_set():
                     with contextlib.suppress(Exception, asyncio.CancelledError):
                         await asyncio.wait_for(ray_queue.put_async(None), timeout=0.5)
 
-        pump_task = asyncio.create_task(_pump_text())
-        stream_handle = self._handle.options(stream=True)
-        response_gen = stream_handle.bistream.remote(request, ray_queue)
         try:
+            stream_handle = self._handle.options(stream=True)
+            response_gen = stream_handle.bistream.remote(request, ray_queue)
+            pump_task = asyncio.create_task(_pump_text())
             async for chunk in response_gen:
                 yield chunk
         finally:
             stop_pumping.set()
             try:
-                with contextlib.suppress(Exception):
-                    response_gen.cancel()
-                if not pump_task.done():
-                    pump_task.cancel()
-                done, _ = await asyncio.wait({pump_task}, timeout=1.0)
-                if pump_task in done and not pump_task.cancelled():
+                if response_gen is not None:
                     with contextlib.suppress(Exception):
-                        pump_task.exception()
+                        response_gen.cancel()
+                if pump_task is not None:
+                    if not pump_task.done():
+                        pump_task.cancel()
+                    done, _ = await asyncio.wait({pump_task}, timeout=1.0)
+                    if pump_task in done and not pump_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            pump_task.exception()
             finally:
                 with contextlib.suppress(Exception):
                     ray_queue.shutdown(force=True)

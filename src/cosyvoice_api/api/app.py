@@ -36,8 +36,13 @@ _EXPOSED_CORS_HEADERS = [
 ]
 
 
-class _PayloadTooLargeError(Exception):
-    """Internal sentinel raised when an incoming HTTP body exceeds ``max_body_bytes``."""
+class _PayloadTooLargeError(BaseException):
+    """Internal sentinel raised when an incoming HTTP body exceeds ``max_body_bytes``.
+
+    Inherits from ``BaseException`` so FastAPI and ``python-multipart`` body parsers
+    cannot swallow it into HTTP 400 before ``RequestContextAndSizeLimitMiddleware``
+    converts it into an HTTP 413 response.
+    """
 
 
 def _sanitize_request_id(raw: str | None) -> str:

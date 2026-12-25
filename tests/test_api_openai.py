@@ -244,3 +244,122 @@ def test_streaming_mid_stream_failure_propagates_and_does_not_leak_active_stream
             json={"input": "Fail encoder init", "response_format": "mp3", "stream": True},
         )
     assert ACTIVE_STREAMS._value.get() == baseline
+
+
+def test_http_streaming_mid_send_disconnect_and_chunked_oversized_413(tmp_path: Path) -> None:
+    import asyncio
+
+    from starlette.types import Message
+
+    from cosyvoice_api.observability import ACTIVE_STREAMS
+
+    # 1. Mid-send client disconnect must close body_iterator + worker stream (no deadlock/leak)
+    baseline = ACTIVE_STREAMS._value.get()
+    worker = LocalWorkerClient(FakeEngine())
+    app = create_fastapi_app(worker=worker, settings=make_test_settings(tmp_path))
+
+    async def _run_disconnect_then_second_request() -> None:
+        req_body = json.dumps(
+            {"input": "Disconnect mid send", "response_format": "pcm", "stream": True}
+        ).encode("utf-8")
+        body_sent = False
+        first_chunk_sent = asyncio.Event()
+
+        async def _receive() -> Message:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": req_body, "more_body": False}
+            await first_chunk_sent.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message: Message) -> None:
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_chunk_sent.set()
+                # Yield control while Starlette's listen_for_disconnect receives http.disconnect
+                await asyncio.sleep(0.05)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/audio/speech",
+            "raw_path": b"/v1/audio/speech",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(req_body)).encode("ascii")),
+            ],
+        }
+        await app(scope, _receive, _send)
+
+        # Immediately after disconnect returns: lock is free and ACTIVE_STREAMS returned to baseline
+        assert worker._lock.locked() is False
+        assert ACTIVE_STREAMS._value.get() == baseline
+
+    asyncio.run(_run_disconnect_then_second_request())
+
+    # Subsequent request completes cleanly without deadlocking on LocalWorkerClient._lock
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/audio/speech",
+        json={"input": "Still healthy", "response_format": "pcm", "stream": True},
+    )
+    assert resp.status_code == 200
+    assert len(resp.content) > 0
+
+    # 2. Chunked request WITHOUT Content-Length exceeding max_http_request_bytes returns HTTP 413
+    small_settings = make_test_settings(tmp_path, max_ref_bytes=1024)
+    small_app = create_fastapi_app(worker=LocalWorkerClient(FakeEngine()), settings=small_settings)
+
+    async def _run_chunked_oversized() -> tuple[int, dict[bytes, bytes], bytes]:
+        # Exceed small_settings.max_http_request_bytes via chunked body with NO Content-Length
+        limit = small_settings.max_http_request_bytes
+        chunk_data = b"x" * (limit // 2 + 1024)
+        chunks = [b'{"input":"' + chunk_data, chunk_data + b'"}']
+        idx = 0
+
+        async def _receive() -> Message:
+            nonlocal idx
+            if idx < len(chunks):
+                body = chunks[idx]
+                idx += 1
+                return {"type": "http.request", "body": body, "more_body": idx < len(chunks)}
+            return {"type": "http.disconnect"}
+
+        status_code = 0
+        resp_headers: dict[bytes, bytes] = {}
+        resp_body = bytearray()
+
+        async def _send(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                resp_headers.update(dict(message.get("headers") or ()))
+            elif message["type"] == "http.response.body":
+                resp_body.extend(message.get("body", b""))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/audio/speech",
+            "raw_path": b"/v1/audio/speech",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+            ],
+        }
+        await small_app(scope, _receive, _send)
+        return status_code, resp_headers, bytes(resp_body)
+
+    code, hdrs, raw_body = asyncio.run(_run_chunked_oversized())
+    assert code == 413
+    assert b"x-request-id" in hdrs
+    assert json.loads(raw_body)["error"]["type"] == "payload_too_large"
