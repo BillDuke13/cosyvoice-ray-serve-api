@@ -301,3 +301,109 @@ def test_event_driven_pipeline_streaming_is_immediate_without_polling_delay() ->
     assert len(chunks) >= 2
     # Upstream 0.1s sleep loop across 4 hops would take >= 0.3s; Condition signaling finishes in ms.
     assert elapsed < 0.25
+
+
+def test_pipeline_does_not_mutate_caller_stop_event_and_handles_bistream_without_transcript() -> (
+    None
+):
+    """Regression test for P0 stop_event mutation, multi-segment streaming, and bistream gating."""
+    observed_llm_calls: list[dict[str, Any]] = []
+
+    class _StubFlow:
+        token_mel_ratio = 2
+        pre_lookahead_len = 2
+
+        def inference(self, *, token: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            return torch.zeros((1, 80, token.shape[1] * 2), dtype=torch.float32)
+
+    class _StubHiFT:
+        def inference(
+            self, *, speech_feat: torch.Tensor, finalize: bool = True
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.full((1, speech_feat.shape[2] * 4), 0.1, dtype=torch.float32), torch.zeros(
+                1, 1, 1
+            )
+
+    class _StubTokenizer:
+        end_of_prompt_id = 10
+
+        def encode(self, text: str) -> list[int]:
+            if "<|endofprompt|>" in text:
+                prefix, _, rest = text.partition("<|endofprompt|>")
+                ids = [1, 10] if prefix else [10]
+                if rest.strip():
+                    ids.extend([2, 3])
+                return ids
+            return [4, 5, 6]
+
+    class _StubTextFrontend:
+        def normalize(self, text: str, *, split: bool = True, enabled: bool = True) -> list[str]:
+            return ["seg1", "seg2"] if split else [text]
+
+    class _StubLLM:
+        def inference(self, **kwargs: Any) -> Any:
+            observed_llm_calls.append({"fn": "inference", **kwargs})
+            yield from range(1, 10)
+
+        def inference_bistream(self, **kwargs: Any) -> Any:
+            observed_llm_calls.append({"fn": "bistream", **kwargs})
+            for _ in kwargs["text_tokens_iter"]:
+                pass
+            yield from range(1, 10)
+
+    cfg = CosyVoice3Config(token_hop_len=4, stream_scale_factor=1)
+    pipeline = CosyVoice3Pipeline(
+        config=cfg,
+        device=torch.device("cpu"),
+        autocast_dtype=torch.float32,
+        tokenizer=_StubTokenizer(),  # type: ignore[arg-type]
+        text_frontend=_StubTextFrontend(),  # type: ignore[arg-type]
+        onnx_frontend=None,  # type: ignore[arg-type]
+        llm=_StubLLM(),  # type: ignore[arg-type]
+        flow=_StubFlow(),  # type: ignore[arg-type]
+        hift=_StubHiFT(),  # type: ignore[arg-type]
+    )
+    speaker = SpeakerFeatures(
+        speech_token=torch.ones((1, 12), dtype=torch.int32),
+        speech_feat=torch.zeros((1, 24, 80), dtype=torch.float32),
+        embedding=torch.zeros((1, 192), dtype=torch.float32),
+    )
+
+    caller_stop = threading.Event()
+    # 1. Cross-lingual multi-segment buffered must run BOTH segments and never set caller_stop
+    buffered = list(
+        pipeline.synthesize_cross_lingual(
+            "Hello. World.", speaker=speaker, stream=False, stop_event=caller_stop
+        )
+    )
+    assert len(buffered) == 2
+    assert not caller_stop.is_set()
+    assert len(observed_llm_calls) == 2
+    assert observed_llm_calls[0]["prompt_text"].shape[1] == 2  # prefix header separated cleanly
+    assert observed_llm_calls[0]["text"].shape[1] == 3  # only utterance body in text_len
+
+    # 2. Bistream without reference transcript passes EMPTY prompt_speech_token to LLM
+    bi_chunks = list(
+        pipeline.synthesize_bistream(
+            iter(["Hello ", "world"]),
+            prompt_text="You are a helpful assistant.<|endofprompt|>",
+            speaker=speaker,
+            stop_event=caller_stop,
+        )
+    )
+    assert len(bi_chunks) >= 1
+    assert not caller_stop.is_set()
+    bi_call = observed_llm_calls[-1]
+    assert bi_call["fn"] == "bistream"
+    assert bi_call["prompt_speech_token"].shape[1] == 0
+
+    # 3. RoPE inv_freq buffers stay float32 even after casting models to bfloat16
+    flow_cfg = FlowConfig(dit_dim=64, dit_depth=1, dit_heads=2, dit_dim_head=32)
+    flow = CausalMaskedDiffWithDiT(flow_cfg).to(dtype=torch.bfloat16)
+    assert isinstance(flow.decoder.estimator, DiT)
+    assert flow.decoder.estimator.rotary_embed.inv_freq.dtype == torch.float32
+
+    qwen_enc = Qwen2Encoder(config=_tiny_qwen_config())
+    qwen_enc.to(dtype=torch.bfloat16)
+    qwen_enc.preserve_fp32_rotary()
+    assert qwen_enc.model.model.rotary_emb.inv_freq.dtype == torch.float32

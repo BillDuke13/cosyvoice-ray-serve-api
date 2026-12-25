@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from cosyvoice_api.models.cosyvoice3.pipeline import CompileMode, LLMVariant, PrecisionMode
-
-ModelSource = Literal["auto", "huggingface", "modelscope"]
-LogFormat = Literal["console", "json"]
+from cosyvoice_api.types import CompileMode, LLMVariant, LogFormat, ModelSource, PrecisionMode
 
 SAMPLE_RATE = 24000
 REFERENCE_AUDIO_SAMPLE_RATE = 16000
 MAX_REFERENCE_AUDIO_DURATION_S = 30.0
+MIN_REFERENCE_AUDIO_DURATION_S = 0.1
 MIN_TTS_SPEED = 0.5
 MAX_TTS_SPEED = 2.0
 
@@ -80,6 +78,7 @@ class AudioSettings(BaseSettings):
     reference_sample_rate: int = REFERENCE_AUDIO_SAMPLE_RATE
     max_reference_audio_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
     max_reference_duration_s: float = Field(default=MAX_REFERENCE_AUDIO_DURATION_S, gt=0.0, le=30.0)
+    max_custom_voices: int = Field(default=256, ge=1, le=10000)
     mp3_bitrate: int = Field(default=192_000, ge=32_000, le=320_000)
     opus_bitrate: int = Field(default=64_000, ge=16_000, le=256_000)
     aac_bitrate: int = Field(default=128_000, ge=32_000, le=320_000)
@@ -96,7 +95,7 @@ class IngressSettings(BaseSettings):
     )
 
     min_replicas: int = Field(default=1, ge=1)
-    initial_replicas: int = Field(default=1, ge=1)
+    initial_replicas: int | None = Field(default=None, ge=1)
     max_replicas: int = Field(default=4, ge=1)
     target_ongoing_requests: int = Field(default=32, ge=1)
     max_ongoing_requests: int = Field(default=64, ge=1)
@@ -106,6 +105,10 @@ class IngressSettings(BaseSettings):
     health_check_timeout_s: float = Field(default=30.0, gt=0.0)
     graceful_shutdown_timeout_s: float = Field(default=30.0, gt=0.0)
 
+    @property
+    def resolved_initial_replicas(self) -> int:
+        return self.min_replicas if self.initial_replicas is None else self.initial_replicas
+
     @model_validator(mode="after")
     def _validate_bounds(self) -> IngressSettings:
         if self.min_replicas > self.max_replicas:
@@ -113,7 +116,23 @@ class IngressSettings(BaseSettings):
                 f"INGRESS_MIN_REPLICAS ({self.min_replicas}) cannot exceed "
                 f"INGRESS_MAX_REPLICAS ({self.max_replicas})."
             )
+        if self.initial_replicas is not None and not (
+            self.min_replicas <= self.initial_replicas <= self.max_replicas
+        ):
+            raise ValueError(
+                f"INGRESS_INITIAL_REPLICAS ({self.initial_replicas}) must be between "
+                f"INGRESS_MIN_REPLICAS ({self.min_replicas}) and "
+                f"INGRESS_MAX_REPLICAS ({self.max_replicas})."
+            )
         return self
+
+    def to_autoscaling_config(self) -> dict[str, Any]:
+        return {
+            "min_replicas": self.min_replicas,
+            "initial_replicas": self.resolved_initial_replicas,
+            "max_replicas": self.max_replicas,
+            "target_ongoing_requests": self.target_ongoing_requests,
+        }
 
 
 class WorkerSettings(BaseSettings):
@@ -127,7 +146,7 @@ class WorkerSettings(BaseSettings):
     )
 
     min_replicas: int = Field(default=1, ge=0)
-    initial_replicas: int = Field(default=1, ge=0)
+    initial_replicas: int | None = Field(default=None, ge=0)
     max_replicas: int = Field(default=2, ge=1)
     target_ongoing_requests: int = Field(default=2, ge=1)
     max_ongoing_requests: int = Field(default=4, ge=1)
@@ -143,6 +162,10 @@ class WorkerSettings(BaseSettings):
     graceful_shutdown_timeout_s: float = Field(default=60.0, gt=0.0)
     graceful_shutdown_wait_loop_s: float = Field(default=5.0, gt=0.0)
 
+    @property
+    def resolved_initial_replicas(self) -> int:
+        return self.min_replicas if self.initial_replicas is None else self.initial_replicas
+
     @model_validator(mode="after")
     def _validate_bounds(self) -> WorkerSettings:
         if self.min_replicas > self.max_replicas:
@@ -150,12 +173,20 @@ class WorkerSettings(BaseSettings):
                 f"WORKER_MIN_REPLICAS ({self.min_replicas}) cannot exceed "
                 f"WORKER_MAX_REPLICAS ({self.max_replicas})."
             )
+        if self.initial_replicas is not None and not (
+            self.min_replicas <= self.initial_replicas <= self.max_replicas
+        ):
+            raise ValueError(
+                f"WORKER_INITIAL_REPLICAS ({self.initial_replicas}) must be between "
+                f"WORKER_MIN_REPLICAS ({self.min_replicas}) and "
+                f"WORKER_MAX_REPLICAS ({self.max_replicas})."
+            )
         return self
 
     def to_autoscaling_config(self) -> dict[str, Any]:
         cfg: dict[str, Any] = {
             "min_replicas": self.min_replicas,
-            "initial_replicas": self.initial_replicas,
+            "initial_replicas": self.resolved_initial_replicas,
             "max_replicas": self.max_replicas,
             "target_ongoing_requests": self.target_ongoing_requests,
             "look_back_period_s": self.look_back_period_s,
@@ -172,19 +203,20 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         extra="ignore",
+        populate_by_name=True,
         env_file=".env",
         env_file_encoding="utf-8",
     )
 
-    root_dir: Path = Field(default=PACKAGE_ROOT, alias="COSYVOICE_ROOT_DIR")
-    serve_host: str = Field(default="0.0.0.0", alias="SERVE_HOST")
-    serve_port: int = Field(default=8000, ge=1, le=65535, alias="SERVE_PORT")
-    cors_allow_origins: str = Field(default="*", alias="CORS_ALLOW_ORIGINS")
-    api_keys: str = Field(default="", alias="COSYVOICE_API_KEYS")
-    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
-    log_format: LogFormat = Field(default="console", alias="LOG_FORMAT")
-    models_root_dir: Path | None = Field(default=None, alias="COSYVOICE_MODELS_DIR")
-    voices_data_dir: Path | None = Field(default=None, alias="COSYVOICE_VOICES_DATA_DIR")
+    root_dir: Path = Field(default=PACKAGE_ROOT, validation_alias="COSYVOICE_ROOT_DIR")
+    serve_host: str = Field(default="0.0.0.0", validation_alias="SERVE_HOST")
+    serve_port: int = Field(default=8000, ge=1, le=65535, validation_alias="SERVE_PORT")
+    cors_allow_origins: str = Field(default="*", validation_alias="CORS_ALLOW_ORIGINS")
+    api_keys: str = Field(default="", validation_alias="COSYVOICE_API_KEYS")
+    log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
+    log_format: LogFormat = Field(default="console", validation_alias="LOG_FORMAT")
+    models_root_dir: Path | None = Field(default=None, validation_alias="COSYVOICE_MODELS_DIR")
+    voices_data_dir: Path | None = Field(default=None, validation_alias="COSYVOICE_VOICES_DATA_DIR")
 
     model: ModelSettings = Field(default_factory=ModelSettings)
     audio: AudioSettings = Field(default_factory=AudioSettings)
@@ -226,22 +258,29 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        origins = list(_parse_csv(self.cors_allow_origins))
-        return origins or ["*"]
+        return list(_parse_csv(self.cors_allow_origins))
 
     @property
     def api_keys_set(self) -> frozenset[str]:
         return frozenset(_parse_csv(self.api_keys))
 
-    def ensure_runtime_dirs(self) -> None:
-        self.pretrained_models_dir.mkdir(parents=True, exist_ok=True)
-        self.custom_voices_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        self.builtin_voices_dir.mkdir(parents=True, exist_ok=True)
+    @property
+    def max_http_request_bytes(self) -> int:
+        # Accommodates base64-encoded (~4/3x) or multipart reference audio plus form/JSON metadata.
+        return int(self.audio.max_reference_audio_bytes * 4 // 3) + 2 * 1024 * 1024
+
+    def ensure_runtime_dirs(
+        self,
+        *,
+        include_models: bool = True,
+        include_voices: bool = True,
+    ) -> None:
+        if include_voices:
+            self.custom_voices_dir.mkdir(parents=True, exist_ok=True)
+        if include_models:
+            self.pretrained_models_dir.mkdir(parents=True, exist_ok=True)
 
     def to_worker_user_config(self) -> dict[str, Any]:
         return {
-            "default_voice": self.model.default_voice,
             "speaker_cache_size": self.model.speaker_cache_size,
-            "llm_variant": self.model.llm_variant,
         }

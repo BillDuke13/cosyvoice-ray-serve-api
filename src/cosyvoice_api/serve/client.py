@@ -5,10 +5,60 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, Protocol, runtime_checkable
 
+from cosyvoice_api.config import Settings
 from cosyvoice_api.engine.protocol import AudioChunk, EngineInfo, SynthesisRequest, TTSEngine
+
+
+def _put_threadsafe(
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[tuple[str, Any]],
+    item: tuple[str, Any],
+    stop_event: threading.Event,
+    *,
+    force: bool = False,
+) -> bool:
+    while not loop.is_closed():
+        if not force and stop_event.is_set():
+            return False
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                asyncio.wait_for(queue.put(item), timeout=0.25),
+                loop,
+            )
+            fut.result()
+            return True
+        except TimeoutError:
+            if stop_event.is_set():
+                return False
+        except BaseException:
+            return False
+    return False
+
+
+async def _await_producer_uninterruptible(producer: asyncio.Task[None]) -> None:
+    cancelled: asyncio.CancelledError | None = None
+    while not producer.done():
+        try:
+            await asyncio.shield(producer)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except BaseException:
+            break
+    if cancelled is not None:
+        raise cancelled
+
+
+def _drain_and_put_sentinel(queue: asyncio.Queue[str | None]) -> None:
+    """Guarantee a non-blocking None sentinel can be enqueued even when the queue is full."""
+    while not queue.empty():
+        with contextlib.suppress(asyncio.QueueEmpty):
+            queue.get_nowait()
+    with contextlib.suppress(asyncio.QueueFull):
+        queue.put_nowait(None)
 
 
 @runtime_checkable
@@ -63,12 +113,12 @@ class LocalWorkerClient:
                 for chunk in self._engine.stream_synthesize(request, stop_event=stop_event):
                     if stop_event.is_set():
                         break
-                    fut = asyncio.run_coroutine_threadsafe(queue.put(("chunk", chunk)), loop)
-                    fut.result()
+                    if not _put_threadsafe(loop, queue, ("chunk", chunk), stop_event):
+                        break
             except BaseException as exc:
-                asyncio.run_coroutine_threadsafe(queue.put(("error", exc)), loop).result()
+                _put_threadsafe(loop, queue, ("error", exc), stop_event, force=True)
             finally:
-                asyncio.run_coroutine_threadsafe(queue.put(("done", None)), loop).result()
+                _put_threadsafe(loop, queue, ("done", None), stop_event, force=True)
 
         async with self._lock:
             producer = asyncio.create_task(asyncio.to_thread(_produce))
@@ -83,8 +133,9 @@ class LocalWorkerClient:
             finally:
                 stop_event.set()
                 while not queue.empty():
-                    queue.get_nowait()
-                await asyncio.shield(producer)
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+                await _await_producer_uninterruptible(producer)
 
     async def bistream(
         self,
@@ -102,12 +153,29 @@ class LocalWorkerClient:
                     if stop_event.is_set():
                         break
                     await in_queue.put(text_delta)
+            except asyncio.CancelledError:
+                raise
             finally:
-                await in_queue.put(None)
+                # Never block forever in finally if the queue is full during cancellation.
+                if stop_event.is_set():
+                    _drain_and_put_sentinel(in_queue)
+                else:
+                    try:
+                        await asyncio.wait_for(in_queue.put(None), timeout=1.0)
+                    except TimeoutError:
+                        _drain_and_put_sentinel(in_queue)
 
         def _sync_text_iter() -> Iterator[str]:
-            while not stop_event.is_set():
-                item = asyncio.run_coroutine_threadsafe(in_queue.get(), loop).result()
+            while not stop_event.is_set() and not loop.is_closed():
+                try:
+                    item = asyncio.run_coroutine_threadsafe(
+                        asyncio.wait_for(in_queue.get(), timeout=0.25),
+                        loop,
+                    ).result()
+                except TimeoutError:
+                    continue
+                except BaseException:
+                    break
                 if item is None:
                     break
                 yield item
@@ -119,11 +187,12 @@ class LocalWorkerClient:
                 ):
                     if stop_event.is_set():
                         break
-                    asyncio.run_coroutine_threadsafe(out_queue.put(("chunk", chunk)), loop).result()
+                    if not _put_threadsafe(loop, out_queue, ("chunk", chunk), stop_event):
+                        break
             except BaseException as exc:
-                asyncio.run_coroutine_threadsafe(out_queue.put(("error", exc)), loop).result()
+                _put_threadsafe(loop, out_queue, ("error", exc), stop_event, force=True)
             finally:
-                asyncio.run_coroutine_threadsafe(out_queue.put(("done", None)), loop).result()
+                _put_threadsafe(loop, out_queue, ("done", None), stop_event, force=True)
 
         async with self._lock:
             pump_task = asyncio.create_task(_pump_text())
@@ -139,50 +208,179 @@ class LocalWorkerClient:
             finally:
                 stop_event.set()
                 pump_task.cancel()
-                with contextlib.suppress(asyncio.QueueFull):
-                    in_queue.put_nowait(None)
+                _drain_and_put_sentinel(in_queue)
                 while not out_queue.empty():
-                    out_queue.get_nowait()
-                await asyncio.gather(pump_task, producer, return_exceptions=True)
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        out_queue.get_nowait()
+                await asyncio.gather(pump_task, return_exceptions=True)
+                await _await_producer_uninterruptible(producer)
 
 
 class RayWorkerClient:
     """WorkerClient bridging Ray Serve Ingress to the decoupled GPU CosyVoiceWorker deployment."""
 
-    def __init__(self, handle: Any, *, worker_min_replicas: int = 1) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        settings: Settings | None = None,
+        worker_min_replicas: int | None = None,
+        worker_deployment_name: str = "CosyVoiceWorker",
+        status_cache_ttl_s: float = 1.0,
+    ) -> None:
         self._handle = handle
-        self._worker_min_replicas = worker_min_replicas
+        self._settings = settings or Settings()
+        self._worker_min_replicas = (
+            self._settings.worker.min_replicas
+            if worker_min_replicas is None
+            else worker_min_replicas
+        )
+        self._worker_deployment_name = worker_deployment_name
+        self._status_cache_ttl_s = status_cache_ttl_s
+        self._cached_worker_state: tuple[float, tuple[str, int] | None] = (0.0, None)
 
-    async def health(self) -> dict[str, Any]:
-        # When scale-to-zero is enabled, avoid triggering a cold start on every /v1/ready probe
-        # unless the caller explicitly queries active replicas or handles are already warm.
-        if self._worker_min_replicas == 0:
-            try:
-                status = await asyncio.wait_for(self._handle.health.remote(), timeout=2.0)
-                return dict(status)
-            except TimeoutError:
-                return {
-                    "ready": True,
-                    "state": "scaled_to_zero",
-                    "device": "autoscale",
-                    "model_variant": "lazy",
-                    "precision": "auto",
-                }
-        return dict(await self._handle.health.remote())
+    def _query_worker_deployment_status(self) -> tuple[str, int] | None:
+        """Inspect Ray Serve's control plane for CosyVoiceWorker replica count without waking it.
 
-    async def info(self) -> EngineInfo:
-        result: EngineInfo = await self._handle.info.remote()
+        Returns ``(deployment_status_str, running_replica_count)`` or ``None`` if unavailable.
+        """
+        now = time.monotonic()
+        cached_at, cached_val = self._cached_worker_state
+        if now - cached_at < self._status_cache_ttl_s:
+            return cached_val
+
+        result: tuple[str, int] | None = None
+        try:
+            from ray import serve
+
+            serve_status = serve.status()
+            target_app = getattr(self._handle, "app_name", None)
+            apps = serve_status.applications
+            candidates = (
+                [apps[target_app]]
+                if isinstance(target_app, str) and target_app in apps
+                else list(apps.values())
+            )
+            for app_status in candidates:
+                dep = app_status.deployments.get(self._worker_deployment_name)
+                if dep is not None:
+                    status_name = str(getattr(dep.status, "value", dep.status)).upper()
+                    replica_states = dep.replica_states or {}
+                    running = sum(
+                        int(count)
+                        for state_key, count in replica_states.items()
+                        if str(getattr(state_key, "value", state_key)).upper() == "RUNNING"
+                    )
+                    result = (status_name, running)
+                    break
+        except Exception:
+            result = None
+
+        self._cached_worker_state = (now, result)
         return result
 
+    def _is_scaled_to_zero(self) -> bool:
+        dep_info = self._query_worker_deployment_status()
+        if dep_info is not None:
+            status_name, running = dep_info
+            # When control plane reports 0 running replicas and healthy/downscaling status,
+            # the worker is cleanly scaled to zero (even if configured via serve_config.yaml).
+            return running == 0 and status_name in {"HEALTHY", "DOWNSCALING"}
+        return False
+
+    def _scaled_to_zero_info(self) -> EngineInfo:
+        return EngineInfo(
+            engine_name="cosyvoice3-native",
+            model_family="cosyvoice3",
+            model_id=self._settings.model.model_id,
+            model_variant=self._settings.model.llm_variant,
+            model_dir=str(self._settings.model_dir),
+            device="scaled_to_zero",
+            precision=self._settings.model.precision,
+            sample_rate=self._settings.audio.sample_rate,
+            loaded=False,
+            speaker_cache_entries=0,
+            speaker_cache_maxsize=self._settings.model.speaker_cache_size,
+            speaker_cache_hits=0,
+            speaker_cache_misses=0,
+            extra={
+                "checkpoint_filename": self._settings.model.checkpoint_filename,
+                "model_source": self._settings.model.model_source,
+                "compile_mode": self._settings.model.compile_mode,
+                "scaled_to_zero": True,
+            },
+        )
+
+    async def health(self) -> dict[str, Any]:
+        # Check Serve control plane first so /v1/ready NEVER wakes a scaled-to-zero GPU worker.
+        dep_info = await asyncio.to_thread(self._query_worker_deployment_status)
+        if dep_info is not None:
+            status_name, running = dep_info
+            if running == 0:
+                if status_name in {"HEALTHY", "DOWNSCALING"}:
+                    return {
+                        "ready": True,
+                        "state": "scaled_to_zero",
+                        "device": "autoscale",
+                        "model_variant": self._settings.model.llm_variant,
+                        "precision": self._settings.model.precision,
+                    }
+                return {
+                    "ready": False,
+                    "state": "unhealthy",
+                    "device": "unknown",
+                    "model_variant": self._settings.model.llm_variant,
+                    "precision": self._settings.model.precision,
+                }
+
+        resp = self._handle.health.remote()
+        try:
+            status = await asyncio.wait_for(resp, timeout=5.0)
+            return dict(status)
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                resp.cancel()
+            return {
+                "ready": False,
+                "state": "unhealthy",
+                "device": "unknown",
+                "model_variant": self._settings.model.llm_variant,
+                "precision": self._settings.model.precision,
+            }
+
+    async def info(self) -> EngineInfo:
+        if await asyncio.to_thread(self._is_scaled_to_zero):
+            return self._scaled_to_zero_info()
+        resp = self._handle.info.remote()
+        try:
+            result: EngineInfo = await asyncio.wait_for(resp, timeout=10.0)
+            return result
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                resp.cancel()
+            raise
+
     async def evict_voice_cache(self, voice_id: str) -> int:
-        evicted: int = await self._handle.evict_voice_cache.remote(voice_id)
-        return evicted
+        if await asyncio.to_thread(self._is_scaled_to_zero):
+            return 0
+        resp = self._handle.evict_voice_cache.remote(voice_id)
+        try:
+            evicted: int = await asyncio.wait_for(resp, timeout=5.0)
+            return evicted
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                resp.cancel()
+            return 0
 
     async def synthesize_stream(self, request: SynthesisRequest) -> AsyncIterator[AudioChunk]:
         stream_handle = self._handle.options(stream=True)
         response_gen = stream_handle.synthesize_stream.remote(request)
-        async for chunk in response_gen:
-            yield chunk
+        try:
+            async for chunk in response_gen:
+                yield chunk
+        finally:
+            with contextlib.suppress(Exception):
+                response_gen.cancel()
 
     async def bistream(
         self,
@@ -191,14 +389,22 @@ class RayWorkerClient:
     ) -> AsyncIterator[AudioChunk]:
         from ray.util.queue import Queue as RayQueue
 
-        ray_queue = RayQueue(maxsize=64)
+        # Reserve 0 cluster CPUs for lightweight text transport queue actors so concurrent WS
+        # sessions cannot starve CPU slots or deadlock worker autoscaling.
+        ray_queue = RayQueue(maxsize=64, actor_options={"num_cpus": 0})
+        stop_pumping = asyncio.Event()
 
         async def _pump_text() -> None:
             try:
                 async for text_delta in text_chunks:
+                    if stop_pumping.is_set():
+                        break
                     await ray_queue.put_async(text_delta)
+            except asyncio.CancelledError:
+                raise
             finally:
-                await ray_queue.put_async(None)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(ray_queue.put_async(None), timeout=0.5)
 
         pump_task = asyncio.create_task(_pump_text())
         stream_handle = self._handle.options(stream=True)
@@ -207,9 +413,11 @@ class RayWorkerClient:
             async for chunk in response_gen:
                 yield chunk
         finally:
+            stop_pumping.set()
+            with contextlib.suppress(Exception):
+                response_gen.cancel()
             pump_task.cancel()
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(ray_queue.put_async(None), timeout=1.0)
-            await asyncio.gather(pump_task, return_exceptions=True)
+                await asyncio.wait_for(pump_task, timeout=1.0)
             with contextlib.suppress(Exception):
                 ray_queue.shutdown(force=True)

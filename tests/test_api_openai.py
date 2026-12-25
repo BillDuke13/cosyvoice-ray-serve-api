@@ -57,9 +57,9 @@ def test_openai_models_and_speech_buffered_streaming_and_sse(tmp_path: Path) -> 
     assert "x-request-id" in mp3_resp.headers
     assert len(mp3_resp.content) > 100
     assert engine.requests[0].mode == SynthesisMode.CROSS_LINGUAL
-    assert engine.requests[0].text == "You are a helpful assistant.<|endofprompt|>Hello world"
+    assert engine.requests[0].text == "Hello world"
 
-    # 2. Buffered Opus with instructions -> INSTRUCT mode
+    # 2. Buffered Opus with instructions -> INSTRUCT mode + 48000 Hz sample-rate header
     opus_resp = client.post(
         "/v1/audio/speech",
         json={
@@ -72,6 +72,7 @@ def test_openai_models_and_speech_buffered_streaming_and_sse(tmp_path: Path) -> 
     )
     assert opus_resp.status_code == 200
     assert opus_resp.headers["content-type"].startswith("audio/ogg")
+    assert opus_resp.headers["x-audio-sample-rate"] == "48000"
     assert engine.requests[1].mode == SynthesisMode.INSTRUCT
     assert (
         engine.requests[1].instruction
@@ -93,7 +94,7 @@ def test_openai_models_and_speech_buffered_streaming_and_sse(tmp_path: Path) -> 
     assert pcm_resp.headers["content-type"].startswith("audio/pcm")
     assert len(pcm_resp.content) == 4800 * 2  # 0.2s * 24000 * 2 bytes
 
-    # 4. OpenAI SSE streaming (speech.audio.delta + speech.audio.done)
+    # 4. OpenAI SSE streaming works even without explicit stream=True
     sse_resp = client.post(
         "/v1/audio/speech",
         json={
@@ -101,7 +102,6 @@ def test_openai_models_and_speech_buffered_streaming_and_sse(tmp_path: Path) -> 
             "input": "Stream SSE",
             "voice": "qwen",
             "response_format": "pcm",
-            "stream": True,
             "stream_format": "sse",
         },
     )
@@ -137,10 +137,15 @@ def test_openai_models_and_speech_buffered_streaming_and_sse(tmp_path: Path) -> 
     )
     assert engine.requests[-1].seed == 42
 
-    # 6. Unknown voice -> 404 OpenAI error envelope; invalid speed -> 422
+    # 6. Unknown voice & unknown route -> 404 OpenAI error envelope; invalid speed -> 422
     not_found = client.post("/v1/audio/speech", json={"input": "Hi", "voice": "nonexistent"})
     assert not_found.status_code == 404
     assert not_found.json()["error"]["type"] == "not_found_error"
+
+    unknown_route = client.get("/v1/does-not-exist")
+    assert unknown_route.status_code == 404
+    assert unknown_route.json()["error"]["type"] == "not_found_error"
+    assert "x-request-id" in unknown_route.headers
 
     bad_speed = client.post("/v1/audio/speech", json={"input": "Hi", "speed": 5.0})
     assert bad_speed.status_code == 422
@@ -158,16 +163,39 @@ def test_bearer_api_key_auth_and_cors(tmp_path: Path) -> None:
     assert client.get("/v1/health").status_code == 200
     assert client.get("/v1/ready").status_code == 200
 
-    # Protected endpoints reject missing/wrong Bearer token
+    # Protected endpoints reject missing/wrong/non-ASCII Bearer tokens cleanly with 401 (never 500)
+    from cosyvoice_api.api.auth import _token_matches
+
+    assert _token_matches("café🔑", frozenset({"secret-token-123"})) is False
     assert client.get("/v1/models").status_code == 401
     assert client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert (
+        client.get("/v1/models", headers={b"Authorization": b"Bearer caf\xe9"}).status_code == 401
+    )
     assert (
         client.get("/v1/models", headers={"Authorization": "Bearer secret-token-123"}).status_code
         == 200
     )
 
-    # CORS checks
+    # Malicious X-Request-ID is replaced rather than echoed verbatim
+    resp = client.get("/v1/health", headers={"X-Request-ID": "bad id with spaces"})
+    assert resp.headers["x-request-id"] != "bad id with spaces"
+
+    # CORS checks + exposed headers
     allowed = client.get("/v1/health", headers={"Origin": "https://app.example"})
     assert allowed.headers.get("access-control-allow-origin") == "https://app.example"
+    exposed = allowed.headers.get("access-control-expose-headers", "")
+    assert "X-Request-ID" in exposed
+    assert "X-Audio-Sample-Rate" in exposed
     blocked = client.get("/v1/health", headers={"Origin": "https://evil.example"})
     assert blocked.headers.get("access-control-allow-origin") is None
+
+    # Oversized inline base64 ref_audio returns HTTP 413
+    small_settings = make_test_settings(tmp_path, max_ref_bytes=1024)
+    small_client = TestClient(
+        create_fastapi_app(worker=LocalWorkerClient(FakeEngine()), settings=small_settings)
+    )
+    big_b64 = base64.b64encode(b"A" * 2048).decode("ascii")
+    over = small_client.post("/v1/audio/speech", json={"input": "Hi", "ref_audio": big_b64})
+    assert over.status_code == 413
+    assert over.json()["error"]["type"] == "payload_too_large"

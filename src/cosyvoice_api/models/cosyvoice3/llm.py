@@ -7,7 +7,6 @@ and replaces legacy tuple-cache indexing in bi-streaming with DynamicCache.get_s
 from __future__ import annotations
 
 import logging
-import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -46,16 +45,30 @@ class Qwen2Encoder(nn.Module):
     ) -> None:
         super().__init__()
         if pretrain_path is not None:
-            load_kwargs: dict[str, Any] = {}
+            # CosyVoice 3.0 loads 100% of Qwen2 weights from llm.rl.pt / llm.pt, so instantiate
+            # directly from CosyVoice-BlankEN/config.json without reading unused model.safetensors.
+            loaded_config = Qwen2Config.from_pretrained(str(pretrain_path))
+            self.model: Qwen2ForCausalLM = Qwen2ForCausalLM(loaded_config)
             if dtype is not None:
-                load_kwargs["dtype"] = dtype
-            self.model: Qwen2ForCausalLM = Qwen2ForCausalLM.from_pretrained(
-                str(pretrain_path), **load_kwargs
-            )
+                self.model.to(dtype=dtype)
         elif config is not None:
             self.model = Qwen2ForCausalLM(config)
         else:
             raise ValueError("Either pretrain_path or config must be provided.")
+        self._fp32_inv_freq: torch.Tensor = (
+            self.model.model.rotary_emb.inv_freq.detach().float().clone()
+        )
+
+    def preserve_fp32_rotary(self) -> None:
+        """Restore Qwen2 rotary inv_freq buffers to float32 after casting weights to bf16/fp16."""
+        rotary = self.model.model.rotary_emb
+        target_device = rotary.inv_freq.device
+        fp32_freq = self._fp32_inv_freq.to(device=target_device, dtype=torch.float32)
+        rotary.inv_freq.data = fp32_freq
+        if hasattr(rotary, "original_inv_freq") and isinstance(
+            rotary.original_inv_freq, torch.Tensor
+        ):
+            rotary.original_inv_freq = fp32_freq.clone()
 
     def embed_text(self, text_tokens: torch.Tensor) -> torch.Tensor:
         out: torch.Tensor = self.model.model.embed_tokens(text_tokens)
@@ -165,7 +178,7 @@ class CosyVoice3LM(nn.Module):
         top_p: float | None = None,
         max_token_text_ratio: float | None = None,
         min_token_text_ratio: float | None = None,
-        stop_event: threading.Event | None = None,
+        stop_event: Any | None = None,
     ) -> Iterator[int]:
         """Generate speech token IDs autoregressively from full target text."""
         device = text.device
@@ -230,7 +243,7 @@ class CosyVoice3LM(nn.Module):
         top_k: int | None = None,
         top_p: float | None = None,
         max_tokens: int = 4096,
-        stop_event: threading.Event | None = None,
+        stop_event: Any | None = None,
     ) -> Iterator[int]:
         """Bidirectional streaming inference: incremental text tensors -> speech token stream."""
         device = prompt_text.device
@@ -269,6 +282,7 @@ class CosyVoice3LM(nn.Module):
 
         out_tokens: list[int] = []
         cache: Any | None = None
+        empty_input = torch.zeros((1, 0, self.llm_input_size), dtype=embed_dtype, device=device)
 
         for text_chunk in text_tokens_iter:
             if stop_event is not None and stop_event.is_set():
@@ -288,7 +302,8 @@ class CosyVoice3LM(nn.Module):
                 else:
                     break
 
-            if prompt_speech_emb.size(1) == 0:
+            # Consume all full text_ratio slices available in this delta instead of stalling.
+            while prompt_speech_emb.size(1) == 0 and len(out_tokens) < max_tokens:
                 need_text = (bool(out_tokens) and out_tokens[-1] == self.fill_token) or (
                     not out_tokens and lm_input.size(1) == prefix_emb.size(1) + 1
                 )
@@ -301,8 +316,9 @@ class CosyVoice3LM(nn.Module):
                             lm_input = torch.cat([lm_input, lm_text], dim=1)
                         text_cache = text_cache[:, text_ratio:]
                     else:
-                        continue
+                        break
 
+                hit_stop = False
                 while len(out_tokens) < max_tokens:
                     if stop_event is not None and stop_event.is_set():
                         return
@@ -328,12 +344,19 @@ class CosyVoice3LM(nn.Module):
                     if token_id == self.fill_token:
                         next_fill_index = len(out_tokens) + speech_ratio + 1
                         out_tokens.append(token_id)
+                        # lm_input was just ingested into cache; clear before finalization.
+                        lm_input = empty_input
                         break
                     if token_id >= self.speech_token_size:
+                        lm_input = empty_input
+                        hit_stop = True
                         break
                     out_tokens.append(token_id)
                     yield token_id
                     lm_input = self.speech_embedding.weight[token_id].reshape(1, 1, -1)
+
+                if hit_stop:
+                    break
 
         # Finalize after input text stream completes
         final_parts = [lm_input] if lm_input.size(1) > 0 else []

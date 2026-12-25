@@ -16,11 +16,15 @@ from cosyvoice_api.config import Settings
 from cosyvoice_api.serve.client import WorkerClient
 from cosyvoice_api.voices.store import (
     InvalidVoiceIdError,
+    VoiceLimitExceededError,
     VoiceNotFoundError,
     VoiceProtectedError,
     VoiceRecord,
     VoiceStore,
 )
+
+MAX_VOICE_REF_TEXT_CHARS = 2000
+MAX_VOICE_DESC_CHARS = 500
 
 
 def _to_voice_info(rec: VoiceRecord) -> VoiceInfo:
@@ -59,6 +63,17 @@ def build_voices_router(
         reference_text: Annotated[str | None, Form()] = None,
         description: Annotated[str | None, Form()] = None,
     ) -> VoiceInfo:
+        if reference_text is not None and len(reference_text) > MAX_VOICE_REF_TEXT_CHARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Field 'reference_text' exceeds max length ({MAX_VOICE_REF_TEXT_CHARS}).",
+            )
+        if description is not None and len(description) > MAX_VOICE_DESC_CHARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Field 'description' exceeds max length ({MAX_VOICE_DESC_CHARS}).",
+            )
+
         raw_audio = await read_upload_bounded(
             reference_audio,
             max_bytes=settings.audio.max_reference_audio_bytes,
@@ -72,12 +87,10 @@ def build_voices_router(
                 reference_text=reference_text,
                 description=description,
             )
-        except InvalidVoiceIdError as exc:
+        except (InvalidVoiceIdError, VoiceLimitExceededError, AudioProcessingError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except VoiceProtectedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
-        except AudioProcessingError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
 
         # Best-effort eviction in case an existing custom voice ID was replaced
         with contextlib.suppress(Exception):

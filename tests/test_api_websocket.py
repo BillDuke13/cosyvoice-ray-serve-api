@@ -83,16 +83,56 @@ def test_websocket_bistream_binary_and_base64_modes(tmp_path: Path) -> None:
 
 
 def test_websocket_auth_rejection_and_invalid_start_frame(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path, api_keys="ws-secret")
+    settings = make_test_settings(
+        tmp_path,
+        api_keys="ws-secret",
+        cors_allow_origins="https://allowed.example",
+    )
     engine = FakeEngine()
     client = TestClient(create_fastapi_app(worker=LocalWorkerClient(engine), settings=settings))
 
+    # Missing auth -> 4401
     with (
         pytest.raises(WebSocketDisconnect) as exc_info,
         client.websocket_connect("/v1/audio/speech/stream"),
     ):
         pass
     assert exc_info.value.code == 4401
+
+    # Disallowed Origin -> 4403
+    with (
+        pytest.raises(WebSocketDisconnect) as origin_exc,
+        client.websocket_connect(
+            "/v1/audio/speech/stream?api_key=ws-secret",
+            headers={"Origin": "https://evil.example"},
+        ),
+    ):
+        pass
+    assert origin_exc.value.code == 4403
+
+    # Sec-WebSocket-Protocol: bearer.<key> auth + Opus reports 48000 Hz
+    with client.websocket_connect(
+        "/v1/audio/speech/stream",
+        subprotocols=["bearer.ws-secret"],
+        headers={"Origin": "https://allowed.example"},
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "voice": "qwen",
+                "response_format": "opus",
+                "encoding": "base64",
+            }
+        )
+        started = ws.receive_json()
+        assert started["type"] == "session.started"
+        assert started["sample_rate"] == 48000
+        ws.send_json({"type": "text.delta", "text": "Opus check"})
+        ws.send_json({"type": "text.done"})
+        while True:
+            ev = ws.receive_json()
+            if ev["type"] == "session.done":
+                break
 
     # Valid query param auth + invalid voice sends structured error frame
     with client.websocket_connect("/v1/audio/speech/stream?api_key=ws-secret") as ws:

@@ -31,7 +31,7 @@ class CosyVoiceIngressImpl:
         worker_client: WorkerClient | None = None,
     ) -> None:
         self.settings = settings or Settings()
-        self.settings.ensure_runtime_dirs()
+        self.settings.ensure_runtime_dirs(include_models=False, include_voices=True)
         configure_logging(self.settings)
 
         self.voice_store = VoiceStore(
@@ -39,10 +39,11 @@ class CosyVoiceIngressImpl:
             custom_dir=self.settings.custom_voices_dir,
             default_voice=self.settings.model.default_voice,
             max_duration_s=self.settings.audio.max_reference_duration_s,
+            max_custom_voices=self.settings.audio.max_custom_voices,
         )
         self.worker: WorkerClient = worker_client or RayWorkerClient(
             worker_handle,
-            worker_min_replicas=self.settings.worker.min_replicas,
+            settings=self.settings,
         )
 
     def __serve_build_asgi_app__(self) -> FastAPI:
@@ -62,12 +63,7 @@ def create_ingress_deployment(settings: Settings | None = None) -> Any:
     resolved = settings or Settings()
     return serve.deployment(
         name="CosyVoiceIngress",
-        autoscaling_config={
-            "min_replicas": resolved.ingress.min_replicas,
-            "initial_replicas": resolved.ingress.initial_replicas,
-            "max_replicas": resolved.ingress.max_replicas,
-            "target_ongoing_requests": resolved.ingress.target_ongoing_requests,
-        },
+        autoscaling_config=resolved.ingress.to_autoscaling_config(),
         ray_actor_options={"num_cpus": resolved.ingress.num_cpus, "num_gpus": 0},
         health_check_period_s=resolved.ingress.health_check_period_s,
         health_check_timeout_s=resolved.ingress.health_check_timeout_s,

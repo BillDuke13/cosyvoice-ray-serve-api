@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -12,7 +13,12 @@ from cosyvoice_api.api.auth import build_auth_dependency
 from cosyvoice_api.api.prompts import format_instruction, format_prompt_text
 from cosyvoice_api.api.schemas import ModelListResponse, ModelObject, OpenAISpeechRequest
 from cosyvoice_api.api.streaming import build_synthesis_http_response, make_inline_reference
-from cosyvoice_api.audio.decoder import AudioProcessingError, decode_base64_audio
+from cosyvoice_api.audio.decoder import (
+    AudioPayloadTooLargeError,
+    AudioProcessingError,
+    decode_base64_audio,
+)
+from cosyvoice_api.audio.formats import StreamFormat
 from cosyvoice_api.config import Settings
 from cosyvoice_api.engine.protocol import SynthesisMode, SynthesisRequest
 from cosyvoice_api.observability import request_id_var
@@ -62,23 +68,32 @@ def build_openai_router(
         req_id = request_id_var.get()
         instructions = payload.instructions.strip() if payload.instructions else None
         ref_text = payload.ref_text.strip() if payload.ref_text else None
+        effective_stream = payload.stream or payload.stream_format == StreamFormat.SSE
 
         if payload.ref_audio is not None:
             try:
-                raw_audio = decode_base64_audio(
+                raw_audio = await asyncio.to_thread(
+                    decode_base64_audio,
                     payload.ref_audio,
                     max_bytes=settings.audio.max_reference_audio_bytes,
                 )
+            except AudioPayloadTooLargeError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from None
             except AudioProcessingError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
-            reference = make_inline_reference(raw_audio, prompt_text=ref_text)
+            reference = await asyncio.to_thread(
+                make_inline_reference, raw_audio, prompt_text=ref_text
+            )
         else:
             try:
-                record, reference = voice_store.resolve_reference(payload.voice)
+                record, reference = await asyncio.to_thread(
+                    voice_store.resolve_reference, payload.voice
+                )
             except InvalidVoiceIdError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             except VoiceNotFoundError as exc:
-                available = [v.voice_id for v in voice_store.list_voices()]
+                records = await asyncio.to_thread(voice_store.list_voices)
+                available = [v.voice_id for v in records]
                 raise HTTPException(
                     status_code=404,
                     detail=f"{exc} Available voices: {available}",
@@ -93,7 +108,7 @@ def build_openai_router(
                 reference=reference,
                 instruction=format_instruction(instructions),
                 speed=payload.speed,
-                stream=payload.stream,
+                stream=effective_stream,
                 seed=payload.seed,
                 request_id=req_id,
             )
@@ -104,17 +119,19 @@ def build_openai_router(
                 reference=reference,
                 prompt_text=format_prompt_text(ref_text),
                 speed=payload.speed,
-                stream=payload.stream,
+                stream=effective_stream,
                 seed=payload.seed,
                 request_id=req_id,
             )
         else:
+            # Pass raw target text so CosyVoice3Pipeline normalizes and splits long paragraphs
+            # before prepending the CosyVoice 3.0 <|endofprompt|> header per segment.
             synth_req = SynthesisRequest(
                 mode=SynthesisMode.CROSS_LINGUAL,
-                text=format_prompt_text(payload.input),
+                text=payload.input,
                 reference=reference,
                 speed=payload.speed,
-                stream=payload.stream,
+                stream=effective_stream,
                 seed=payload.seed,
                 request_id=req_id,
             )

@@ -69,6 +69,7 @@ class EngineInfo:
     sample_rate: int
     loaded: bool
     speaker_cache_entries: int = 0
+    speaker_cache_maxsize: int = 64
     speaker_cache_hits: int = 0
     speaker_cache_misses: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
@@ -92,6 +93,8 @@ class TTSEngine(Protocol):
     def close(self) -> None: ...
 
     def info(self) -> EngineInfo: ...
+
+    def resize_speaker_cache(self, maxsize: int) -> None: ...
 
     def evict_voice_cache(self, voice_id: str) -> int: ...
 

@@ -1,6 +1,7 @@
 """In-memory PyAV + soxr audio decoding, validation, and continuous streaming encoding."""
 
 from cosyvoice_api.audio.decoder import (
+    AudioPayloadTooLargeError,
     AudioProcessingError,
     decode_audio_bytes,
     decode_base64_audio,
@@ -18,6 +19,7 @@ from cosyvoice_api.audio.formats import AudioFormat, StreamFormat
 
 __all__ = [
     "AudioFormat",
+    "AudioPayloadTooLargeError",
     "AudioProcessingError",
     "StreamFormat",
     "StreamingAudioEncoder",

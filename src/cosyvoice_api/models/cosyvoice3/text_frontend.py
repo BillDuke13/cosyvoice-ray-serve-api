@@ -55,25 +55,65 @@ def replace_blank_between_cjk(text: str) -> str:
     return "".join(out)
 
 
+def _safe_number_to_words(digits: str, inflect_engine: inflect.engine) -> str:
+    if len(digits) > 18:
+        return " ".join(str(inflect_engine.number_to_words(ch)) for ch in digits)
+    try:
+        return str(inflect_engine.number_to_words(digits))
+    except Exception:
+        return " ".join(str(inflect_engine.number_to_words(ch)) for ch in digits)
+
+
 def spell_out_numbers(text: str, inflect_engine: inflect.engine) -> str:
     parts: list[str] = []
     start: int | None = None
     for idx, ch in enumerate(text):
-        if ch.isdigit():
+        if ch.isascii() and ch.isdigit():
             if start is None:
                 start = idx
         else:
             if start is not None:
-                parts.append(str(inflect_engine.number_to_words(text[start:idx])))
+                parts.append(_safe_number_to_words(text[start:idx], inflect_engine))
                 start = None
             parts.append(ch)
     if start is not None:
-        parts.append(str(inflect_engine.number_to_words(text[start:])))
+        parts.append(_safe_number_to_words(text[start:], inflect_engine))
     return "".join(parts)
 
 
 def is_only_punctuation(text: str) -> bool:
     return bool(_ONLY_PUNCTUATION_RE.fullmatch(text))
+
+
+def _split_oversized_segment(
+    segment: str,
+    *,
+    lang: str,
+    max_units: int,
+    measure: Callable[[str], int],
+) -> list[str]:
+    if measure(segment) <= max_units:
+        return [segment]
+    if lang == "zh":
+        return [segment[i : i + max_units] for i in range(0, len(segment), max_units)]
+
+    words = segment.split()
+    if len(words) <= 1:
+        step = max(max_units * 4, 16)
+        return [segment[i : i + step] for i in range(0, len(segment), step)]
+
+    chunks: list[str] = []
+    buf: list[str] = []
+    for word in words:
+        candidate = " ".join([*buf, word]) if buf else word
+        if buf and measure(candidate) > max_units:
+            chunks.append(" ".join(buf))
+            buf = [word]
+        else:
+            buf.append(word)
+    if buf:
+        chunks.append(" ".join(buf))
+    return chunks
 
 
 def split_paragraph(
@@ -118,15 +158,25 @@ def split_paragraph(
             else:
                 start = idx + 1
 
+    bounded_utts: list[str] = []
+    for utt in raw_utts:
+        bounded_utts.extend(
+            _split_oversized_segment(utt, lang=lang, max_units=token_max_n, measure=_utt_len)
+        )
+
     merged: list[str] = []
     current = ""
-    for utt in raw_utts:
+    for utt in bounded_utts:
         if current and _utt_len(current + utt) > token_max_n and _utt_len(current) > token_min_n:
             merged.append(current)
             current = ""
         current += utt
     if current:
-        if merged and _utt_len(current) < merge_len:
+        if (
+            merged
+            and _utt_len(current) < merge_len
+            and _utt_len(merged[-1] + current) <= token_max_n
+        ):
             merged[-1] += current
         else:
             merged.append(current)
@@ -144,8 +194,8 @@ class CosyVoice3TextFrontend:
         try:
             from wetext import Normalizer
 
-            self._zh_normalizer = Normalizer(remove_erhua=False)
-            self._en_normalizer = Normalizer()
+            self._zh_normalizer = Normalizer(lang="zh", remove_erhua=False)
+            self._en_normalizer = Normalizer(lang="en")
             self.backend = "wetext"
             logger.info("Initialized WeText text normalization frontend.")
         except Exception as exc:

@@ -7,13 +7,11 @@ from cosyvoice_api.models.cosyvoice3.config import (
     LLMConfig,
 )
 from cosyvoice_api.models.cosyvoice3.pipeline import (
-    CompileMode,
     CosyVoice3Pipeline,
-    LLMVariant,
-    PrecisionMode,
     SpeakerFeatures,
     resolve_autocast_dtype,
 )
+from cosyvoice_api.types import CompileMode, LLMVariant, PrecisionMode
 
 __all__ = [
     "CompileMode",

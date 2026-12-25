@@ -64,6 +64,7 @@ class OpenAISpeechRequest(BaseModel):
     )
     ref_audio: str | None = Field(
         default=None,
+        max_length=40_000_000,
         description=(
             "Optional inline base64 or data:audio/...;base64,... reference clip for cloning."
         ),
@@ -187,6 +188,6 @@ class WebSocketStartConfig(BaseModel):
     encoding: Literal["binary", "base64"] = "binary"
     speed: float = Field(default=1.0, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
     instructions: str | None = Field(default=None, max_length=1000)
-    ref_audio: str | None = None
+    ref_audio: str | None = Field(default=None, max_length=40_000_000)
     ref_text: str | None = Field(default=None, max_length=2000)
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)

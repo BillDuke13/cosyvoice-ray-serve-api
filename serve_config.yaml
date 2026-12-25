@@ -41,7 +41,8 @@ applications:
           num_gpus: 0
 
       - name: CosyVoiceWorker
-        # Set min_replicas: 0 and downscale_to_zero_delay_s (e.g. 600) to enable GPU scale-to-zero.
+        # Set min_replicas: 0, initial_replicas: 0, and downscale_to_zero_delay_s (e.g. 600)
+        # to enable GPU scale-to-zero. For CPU-only hosts, set num_gpus: 0.
         autoscaling_config:
           min_replicas: 1
           initial_replicas: 1
@@ -60,6 +61,4 @@ applications:
           num_cpus: 2.0
           num_gpus: 1.0
         user_config:
-          default_voice: "qwen"
           speaker_cache_size: 64
-          llm_variant: "rl"

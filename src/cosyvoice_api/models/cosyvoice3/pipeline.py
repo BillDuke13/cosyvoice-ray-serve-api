@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -31,12 +31,26 @@ from cosyvoice_api.models.cosyvoice3.llm import CosyVoice3LM, Qwen2Encoder
 from cosyvoice_api.models.cosyvoice3.onnx_frontend import CosyVoice3OnnxFrontend
 from cosyvoice_api.models.cosyvoice3.text_frontend import CosyVoice3TextFrontend
 from cosyvoice_api.models.cosyvoice3.tokenizer import CosyVoice3Tokenizer
+from cosyvoice_api.types import CompileMode, LLMVariant, PrecisionMode
 
 logger = logging.getLogger(__name__)
 
-PrecisionMode = Literal["auto", "bf16", "fp16", "fp32"]
-LLMVariant = Literal["rl", "base"]
-CompileMode = Literal["none", "default", "reduce-overhead"]
+_END_OF_PROMPT = "<|endofprompt|>"
+_DEFAULT_PROMPT_PREFIX = f"You are a helpful assistant.{_END_OF_PROMPT}"
+
+
+class _StopSignal:
+    """Per-segment cancellation signal that observes an external stop_event without mutating it."""
+
+    def __init__(self, parent: threading.Event | None = None) -> None:
+        self._parent = parent
+        self._local = threading.Event()
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or (self._parent is not None and self._parent.is_set())
+
+    def cancel_local(self) -> None:
+        self._local.set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,11 +80,21 @@ def resolve_autocast_dtype(device: torch.device, precision: PrecisionMode) -> to
 
 
 def _set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    clamped = int(seed) & 0xFFFFFFFF
+    random.seed(clamped)
+    np.random.seed(clamped)
+    torch.manual_seed(clamped)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+        torch.cuda.manual_seed_all(clamped)
+
+
+def _split_prompt_prefix(text: str) -> tuple[str, str]:
+    """Split ``<prefix><|endofprompt|><body>`` into ``(prefix_with_marker, body)``."""
+    idx = text.find(_END_OF_PROMPT)
+    if idx == -1:
+        return _DEFAULT_PROMPT_PREFIX, text
+    split_at = idx + len(_END_OF_PROMPT)
+    return text[:split_at], text[split_at:]
 
 
 class CosyVoice3Pipeline:
@@ -123,6 +147,7 @@ class CosyVoice3Pipeline:
         config = CosyVoice3Config.from_model_dir(model_dir)
         autocast_dtype = resolve_autocast_dtype(device, precision)
         use_cuda = device.type == "cuda"
+        cuda_device_id = int(device.index or 0) if use_cuda else 0
 
         blank_en_dir = model_dir / "CosyVoice-BlankEN"
         tokenizer = CosyVoice3Tokenizer(blank_en_dir, skip_special_tokens=True)
@@ -131,6 +156,7 @@ class CosyVoice3Pipeline:
             campplus_path=model_dir / "campplus.onnx",
             speech_tokenizer_path=model_dir / "speech_tokenizer_v3.onnx",
             use_cuda=use_cuda,
+            cuda_device_id=cuda_device_id,
         )
 
         # 1. LLM (llm.rl.pt preferred when variant == "rl")
@@ -150,8 +176,9 @@ class CosyVoice3Pipeline:
         llm_state = torch.load(llm_ckpt_path, map_location="cpu", weights_only=True)
         llm.load_state_dict(llm_state, strict=True)
         llm.to(device=device, dtype=autocast_dtype if use_cuda else torch.float32).eval()
+        qwen_encoder.preserve_fp32_rotary()
 
-        # 2. Flow Matching DiT
+        # 2. Flow Matching DiT (RotaryEmbedding._apply keeps inv_freq in float32)
         flow = CausalMaskedDiffWithDiT(config.flow)
         flow_state = torch.load(model_dir / "flow.pt", map_location="cpu", weights_only=True)
         flow.load_state_dict(flow_state, strict=True)
@@ -164,8 +191,21 @@ class CosyVoice3Pipeline:
         hift.prepare_for_inference(device)
 
         if compile_mode != "none" and use_cuda:
-            logger.info("Compiling CosyVoice 3.0 DiT estimator (mode=%s).", compile_mode)
-            flow.decoder.estimator = torch.compile(flow.decoder.estimator, mode=compile_mode)  # type: ignore[assignment]
+            # Always enable dynamic shapes and disable CUDA Graphs on variable-length DiT audio
+            # sequences to avoid unbounded per-length CUDA Graph VRAM pools.
+            resolved_mode = "default" if compile_mode == "reduce-overhead" else compile_mode
+            if compile_mode == "reduce-overhead":
+                logger.info(
+                    "Using dynamic torch.compile(mode='default') for variable-length DiT "
+                    "instead of static CUDA-graph reduce-overhead."
+                )
+            else:
+                logger.info(
+                    "Compiling CosyVoice 3.0 DiT estimator (mode=%s, dynamic=True).", resolved_mode
+                )
+            flow.decoder.estimator = torch.compile(  # type: ignore[assignment]
+                flow.decoder.estimator, mode=resolved_mode, dynamic=True
+            )
 
         logger.info(
             "Loaded CosyVoice 3.0 pipeline (variant=%s, device=%s, dtype=%s, compile=%s).",
@@ -214,6 +254,15 @@ class CosyVoice3Pipeline:
         tensor = torch.tensor([ids], dtype=torch.int32, device=self.device)
         length = torch.tensor([tensor.shape[1]], dtype=torch.int32, device=self.device)
         return tensor, length
+
+    def _normalize_prompt_with_prefix(self, prompt_text: str) -> str:
+        prefix, body = _split_prompt_prefix(prompt_text)
+        body = body.strip()
+        if not body:
+            return prefix
+        normalized = self.text_frontend.normalize(body, split=False)
+        resolved_body = normalized[0] if normalized else body
+        return f"{prefix}{resolved_body}"
 
     def _token2wav(
         self,
@@ -274,18 +323,24 @@ class CosyVoice3Pipeline:
         flow_embedding: torch.Tensor,
         stream: bool,
         speed: float,
-        stop_event: threading.Event | None = None,
+        segment_stop: _StopSignal,
+        filter_silent: bool = True,
     ) -> Iterator[torch.Tensor]:
         """Run LLM producer concurrently with Flow+HiFT consumer via Condition signaling."""
         cond = threading.Condition()
         tokens: list[int] = []
         done = False
         producer_error: list[BaseException] = []
+        caller_stream = (
+            torch.cuda.current_stream(self.device) if self._llm_stream is not None else None
+        )
 
         def _produce() -> None:
             nonlocal done
             silent_streak = 0
             max_silent = 5
+            if self._llm_stream is not None and caller_stream is not None:
+                self._llm_stream.wait_stream(caller_stream)
             stream_ctx = (
                 torch.cuda.stream(self._llm_stream)
                 if self._llm_stream is not None
@@ -294,9 +349,9 @@ class CosyVoice3Pipeline:
             try:
                 with stream_ctx, self._autocast_ctx():
                     for tok in token_producer:
-                        if stop_event is not None and stop_event.is_set():
+                        if segment_stop.is_set():
                             break
-                        if tok in self.silent_tokens:
+                        if filter_silent and tok in self.silent_tokens:
                             silent_streak += 1
                             if silent_streak > max_silent:
                                 continue
@@ -308,6 +363,8 @@ class CosyVoice3Pipeline:
             except BaseException as exc:
                 producer_error.append(exc)
             finally:
+                if self._llm_stream is not None:
+                    self._llm_stream.synchronize()
                 with cond:
                     done = True
                     cond.notify_all()
@@ -333,13 +390,13 @@ class CosyVoice3Pipeline:
 
                     with cond:
                         while len(tokens) < needed and not done:
-                            if stop_event is not None and stop_event.is_set():
+                            if segment_stop.is_set():
                                 break
                             cond.wait(timeout=0.5)
 
                         if producer_error:
                             raise producer_error[0]
-                        if stop_event is not None and stop_event.is_set():
+                        if segment_stop.is_set():
                             return
                         available = len(tokens)
                         if available >= needed:
@@ -369,7 +426,7 @@ class CosyVoice3Pipeline:
                 thread.join()
                 if producer_error:
                     raise producer_error[0]
-                if stop_event is not None and stop_event.is_set():
+                if segment_stop.is_set():
                     return
                 if tokens:
                     final_tensor = torch.tensor(tokens, dtype=torch.int32).unsqueeze(0)
@@ -390,7 +447,7 @@ class CosyVoice3Pipeline:
                 thread.join()
                 if producer_error:
                     raise producer_error[0]
-                if stop_event is not None and stop_event.is_set():
+                if segment_stop.is_set():
                     return
                 if not tokens:
                     return
@@ -409,8 +466,8 @@ class CosyVoice3Pipeline:
                 if wav.numel() > 0:
                     yield wav
         finally:
-            if stop_event is not None:
-                stop_event.set()
+            # Only signal local segment shutdown; never mutate the caller's stop_event.
+            segment_stop.cancel_local()
             with cond:
                 cond.notify_all()
             thread.join(timeout=5.0)
@@ -428,13 +485,13 @@ class CosyVoice3Pipeline:
     ) -> Iterator[torch.Tensor]:
         if seed is not None:
             _set_seed(seed)
-        norm_prompt_list = self.text_frontend.normalize(prompt_text, split=False)
-        norm_prompt = norm_prompt_list[0] if norm_prompt_list else prompt_text
+        norm_prompt = self._normalize_prompt_with_prefix(prompt_text)
         prompt_tok, prompt_tok_len = self._encode_text_tensor(norm_prompt)
 
         for segment in self.text_frontend.normalize(text, split=True):
             if stop_event is not None and stop_event.is_set():
                 return
+            seg_stop = _StopSignal(stop_event)
             seg_tok, seg_tok_len = self._encode_text_tensor(segment)
             llm_tokens = self.llm.inference(
                 text=seg_tok,
@@ -445,7 +502,7 @@ class CosyVoice3Pipeline:
                 prompt_speech_token_len=torch.tensor(
                     [speaker.speech_token.shape[1]], dtype=torch.int32, device=self.device
                 ),
-                stop_event=stop_event,
+                stop_event=seg_stop,
             )
             yield from self._run_token_stream_to_wav(
                 token_producer=llm_tokens,
@@ -454,7 +511,7 @@ class CosyVoice3Pipeline:
                 flow_embedding=speaker.embedding,
                 stream=stream,
                 speed=speed,
-                stop_event=stop_event,
+                segment_stop=seg_stop,
             )
 
     def synthesize_cross_lingual(
@@ -469,22 +526,24 @@ class CosyVoice3Pipeline:
     ) -> Iterator[torch.Tensor]:
         if seed is not None:
             _set_seed(seed)
-        empty_text = torch.zeros((1, 0), dtype=torch.int32, device=self.device)
-        empty_len = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        prefix, body = _split_prompt_prefix(text)
+        prefix_tok, prefix_len = self._encode_text_tensor(prefix)
         empty_speech = torch.zeros((1, 0), dtype=torch.int32, device=self.device)
+        empty_len = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
-        for segment in self.text_frontend.normalize(text, split=True):
+        for segment in self.text_frontend.normalize(body, split=True):
             if stop_event is not None and stop_event.is_set():
                 return
+            seg_stop = _StopSignal(stop_event)
             seg_tok, seg_tok_len = self._encode_text_tensor(segment)
             llm_tokens = self.llm.inference(
                 text=seg_tok,
                 text_len=seg_tok_len,
-                prompt_text=empty_text,
-                prompt_text_len=empty_len,
+                prompt_text=prefix_tok,
+                prompt_text_len=prefix_len,
                 prompt_speech_token=empty_speech,
                 prompt_speech_token_len=empty_len,
-                stop_event=stop_event,
+                stop_event=seg_stop,
             )
             yield from self._run_token_stream_to_wav(
                 token_producer=llm_tokens,
@@ -493,7 +552,7 @@ class CosyVoice3Pipeline:
                 flow_embedding=speaker.embedding,
                 stream=stream,
                 speed=speed,
-                stop_event=stop_event,
+                segment_stop=seg_stop,
             )
 
     def synthesize_instruct(
@@ -516,6 +575,7 @@ class CosyVoice3Pipeline:
         for segment in self.text_frontend.normalize(text, split=True):
             if stop_event is not None and stop_event.is_set():
                 return
+            seg_stop = _StopSignal(stop_event)
             seg_tok, seg_tok_len = self._encode_text_tensor(segment)
             llm_tokens = self.llm.inference(
                 text=seg_tok,
@@ -524,7 +584,7 @@ class CosyVoice3Pipeline:
                 prompt_text_len=instruct_tok_len,
                 prompt_speech_token=empty_speech,
                 prompt_speech_token_len=empty_len,
-                stop_event=stop_event,
+                stop_event=seg_stop,
             )
             yield from self._run_token_stream_to_wav(
                 token_producer=llm_tokens,
@@ -533,7 +593,7 @@ class CosyVoice3Pipeline:
                 flow_embedding=speaker.embedding,
                 stream=stream,
                 speed=speed,
-                stop_event=stop_event,
+                segment_stop=seg_stop,
             )
 
     def synthesize_voice_conversion(
@@ -547,6 +607,7 @@ class CosyVoice3Pipeline:
     ) -> Iterator[torch.Tensor]:
         source_tokens = self.onnx_frontend.extract_speech_token(source_waveform_16k)
         token_list = [int(t) for t in source_tokens.flatten().tolist()]
+        seg_stop = _StopSignal(stop_event)
         yield from self._run_token_stream_to_wav(
             token_producer=iter(token_list),
             flow_prompt_token=speaker.speech_token,
@@ -554,7 +615,8 @@ class CosyVoice3Pipeline:
             flow_embedding=speaker.embedding,
             stream=stream,
             speed=speed,
-            stop_event=stop_event,
+            segment_stop=seg_stop,
+            filter_silent=False,
         )
 
     def synthesize_bistream(
@@ -571,11 +633,24 @@ class CosyVoice3Pipeline:
         if seed is not None:
             _set_seed(seed)
 
+        seg_stop = _StopSignal(stop_event)
         prompt_tok, _ = self._encode_text_tensor(prompt_text)
+        prompt_ids = prompt_tok.flatten().tolist()
+        has_reference_transcript = (
+            self.tokenizer.end_of_prompt_id in prompt_ids
+            and prompt_ids.index(self.tokenizer.end_of_prompt_id) < len(prompt_ids) - 1
+        )
+        # Only feed reference speech tokens to LLM bistream when a reference transcript is paired
+        # after <|endofprompt|>; otherwise Flow alone provides speaker timbre.
+        llm_prompt_speech = (
+            speaker.speech_token.to(self.device)
+            if has_reference_transcript
+            else torch.zeros((1, 0), dtype=torch.int32, device=self.device)
+        )
 
         def _text_token_iter() -> Iterator[torch.Tensor]:
             for raw_chunk in text_chunks:
-                if stop_event is not None and stop_event.is_set():
+                if seg_stop.is_set():
                     return
                 if not raw_chunk:
                     continue
@@ -586,8 +661,8 @@ class CosyVoice3Pipeline:
         llm_tokens = self.llm.inference_bistream(
             text_tokens_iter=_text_token_iter(),
             prompt_text=prompt_tok,
-            prompt_speech_token=speaker.speech_token.to(self.device),
-            stop_event=stop_event,
+            prompt_speech_token=llm_prompt_speech,
+            stop_event=seg_stop,
         )
         yield from self._run_token_stream_to_wav(
             token_producer=llm_tokens,
@@ -596,5 +671,5 @@ class CosyVoice3Pipeline:
             flow_embedding=speaker.embedding,
             stream=True,
             speed=speed,
-            stop_event=stop_event,
+            segment_stop=seg_stop,
         )

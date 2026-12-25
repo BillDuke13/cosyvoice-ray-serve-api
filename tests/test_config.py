@@ -24,7 +24,6 @@ def test_default_model_settings_prefer_rl_checkpoint() -> None:
 def test_worker_settings_scale_to_zero_autoscaling_config() -> None:
     worker = WorkerSettings(
         min_replicas=0,
-        initial_replicas=0,
         max_replicas=4,
         downscale_to_zero_delay_s=600.0,
     )
@@ -34,16 +33,26 @@ def test_worker_settings_scale_to_zero_autoscaling_config() -> None:
     assert auto["max_replicas"] == 4
     assert auto["downscale_to_zero_delay_s"] == 600.0
 
+    # Raising min_replicas without setting initial_replicas must default initial_replicas to min
+    scaled_up = WorkerSettings(min_replicas=2, max_replicas=4)
+    assert scaled_up.to_autoscaling_config()["initial_replicas"] == 2
 
-def test_worker_and_ingress_bounds_reject_min_exceeding_max() -> None:
+
+def test_worker_and_ingress_bounds_reject_invalid_replica_ranges() -> None:
     with pytest.raises(ValidationError):
         WorkerSettings(min_replicas=3, max_replicas=2)
 
     with pytest.raises(ValidationError):
+        WorkerSettings(min_replicas=2, initial_replicas=1, max_replicas=4)
+
+    with pytest.raises(ValidationError):
         IngressSettings(min_replicas=5, max_replicas=2)
 
+    with pytest.raises(ValidationError):
+        IngressSettings(min_replicas=2, initial_replicas=1, max_replicas=4)
 
-def test_settings_env_parsing_and_runtime_dirs(
+
+def test_settings_env_parsing_populate_by_name_and_empty_cors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("COSYVOICE_ROOT_DIR", str(tmp_path))
@@ -61,4 +70,9 @@ def test_settings_env_parsing_and_runtime_dirs(
     assert settings.log_level == "DEBUG"
     assert settings.pretrained_models_dir.exists()
     assert settings.custom_voices_dir.exists()
-    assert settings.logs_dir.exists()
+
+    # populate_by_name=True allows field-name kwargs without silently dropping api_keys
+    direct = Settings(api_keys="direct-secret", cors_allow_origins="", root_dir=tmp_path)
+    assert direct.api_keys_set == frozenset({"direct-secret"})
+    # Explicitly empty CORS_ALLOW_ORIGINS disables CORS instead of reverting to "*"
+    assert direct.cors_origins_list == []

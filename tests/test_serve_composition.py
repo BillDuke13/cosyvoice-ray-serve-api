@@ -142,26 +142,131 @@ def test_worker_impl_health_streaming_bistream_and_reconfigure(tmp_path: Path) -
         worker.check_health()
 
 
-def test_ray_worker_client_scale_to_zero_readiness() -> None:
-    class _SlowHandle:
+def test_ray_worker_client_scale_to_zero_readiness_and_timeout_cancel() -> None:
+    called = 0
+
+    class _CountingHandle:
+        app_name = "cosyvoice_serve_app"
+
         class _HealthMethod:
-            async def remote(self) -> dict[str, object]:
-                await asyncio.sleep(5.0)
-                return {"ready": True}
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            def remote(self) -> Any:
+                nonlocal called
+                called += 1
+
+                class _SlowResp:
+                    def __init__(self, outer: Any) -> None:
+                        self._outer = outer
+
+                    def cancel(self) -> None:
+                        self._outer.cancelled = True
+
+                    def __await__(self) -> Any:
+                        return asyncio.sleep(5.0).__await__()
+
+                return _SlowResp(self)
 
         health = _HealthMethod()
 
-    client = RayWorkerClient(_SlowHandle(), worker_min_replicas=0)
-    status = asyncio.run(client.health())
-    assert status["ready"] is True
-    assert status["state"] == "scaled_to_zero"
+    handle = _CountingHandle()
+    client = RayWorkerClient(handle, worker_min_replicas=0)
+
+    # 1. Control plane reports 0 RUNNING + HEALTHY -> returns scaled_to_zero WITHOUT calling handle
+    with patch.object(client, "_query_worker_deployment_status", return_value=("HEALTHY", 0)):
+        status = asyncio.run(client.health())
+        assert status["ready"] is True
+        assert status["state"] == "scaled_to_zero"
+        assert called == 0
+        # info() and evict_voice_cache() also avoid waking the worker
+        assert asyncio.run(client.evict_voice_cache("qwen")) == 0
+        s2z_info = asyncio.run(client.info())
+        assert s2z_info.extra["scaled_to_zero"] is True
+        assert called == 0
+
+    # 2. Warm replica timing out -> cancels DeploymentResponse and reports unhealthy (never 200)
+    with (
+        patch.object(client, "_query_worker_deployment_status", return_value=("HEALTHY", 1)),
+        patch("cosyvoice_api.serve.client.asyncio.wait_for", side_effect=TimeoutError),
+    ):
+        unhealthy = asyncio.run(client.health())
+        assert unhealthy["ready"] is False
+        assert unhealthy["state"] == "unhealthy"
+        assert handle.health.cancelled is True
+
+
+def test_worker_bistream_handles_ray_queue_empty_subclass_and_reconfigure_bool_guard(
+    tmp_path: Path,
+) -> None:
+    from ray.util.queue import Empty as RayQueueEmpty
+
+    class _RayEmptySubclass(RayQueueEmpty):
+        """Mimics Ray's dynamic RayTaskError(Empty) subclass whose __name__ != 'Empty'."""
+
+    _RayEmptySubclass.__name__ = "RayTaskError(Empty)"
+
+    class _DelayedRayLikeQueue:
+        def __init__(self) -> None:
+            self._items: list[Any] = ["_EMPTY_", "Hello ", "Ray", None]
+
+        def get(self, block: bool = True, timeout: float | None = None) -> Any:
+            val = self._items.pop(0)
+            if val == "_EMPTY_":
+                raise _RayEmptySubclass()
+            return val
+
+    settings = make_test_settings(tmp_path)
+    engine = FakeEngine()
+    worker = CosyVoiceWorkerImpl(settings=settings, engine=engine)
+    ref = ReferenceAudioPayload(
+        raw_bytes=make_wav_bytes(duration_s=0.3),
+        content_sha256="deadbeef",
+        voice_id="qwen",
+    )
+    req = SynthesisRequest(
+        mode=SynthesisMode.BISTREAM,
+        reference=ref,
+        prompt_text="You are a helpful assistant.<|endofprompt|>",
+        stream=True,
+    )
+
+    async def _run() -> None:
+        chunks = [c async for c in worker.bistream(req, _DelayedRayLikeQueue())]
+        assert len(chunks) == 2
+        assert engine.bistream_texts[-1] == ["Hello ", "Ray"]
+
+        # Boolean speaker_cache_size must be ignored (not shrink cache to 1)
+        await worker.reconfigure({"speaker_cache_size": True})
+        assert engine.info().speaker_cache_maxsize == 64
+        await worker.reconfigure({"speaker_cache_size": 16})
+        assert engine.info().speaker_cache_maxsize == 16
+
+    asyncio.run(_run())
 
 
 def test_worker_actor_options_and_serve_config_yaml_and_cli(tmp_path: Path) -> None:
-    settings = make_test_settings(tmp_path)
-    with patch("cosyvoice_api.serve.worker.torch.cuda.is_available", return_value=False):
-        opts = build_worker_actor_options(settings)
-        assert "num_gpus" not in opts
+    from cosyvoice_api.config import WorkerSettings
+
+    settings = make_test_settings(tmp_path).model_copy(
+        update={"worker": WorkerSettings(num_gpus=1.0)}
+    )
+    with (
+        patch("cosyvoice_api.serve.worker.ray.is_initialized", return_value=True),
+        patch(
+            "cosyvoice_api.serve.worker.ray.cluster_resources",
+            return_value={"CPU": 8.0, "GPU": 2.0},
+        ),
+    ):
+        gpu_opts = build_worker_actor_options(settings)
+        assert gpu_opts["num_gpus"] == 1.0
+
+    with (
+        patch("cosyvoice_api.serve.worker.ray.is_initialized", return_value=True),
+        patch("cosyvoice_api.serve.worker.ray.cluster_resources", return_value={"CPU": 8.0}),
+    ):
+        cpu_opts = build_worker_actor_options(settings)
+        assert "num_gpus" not in cpu_opts
 
     repo_root = Path(__file__).resolve().parents[1]
     cfg = yaml.safe_load((repo_root / "serve_config.yaml").read_text(encoding="utf-8"))

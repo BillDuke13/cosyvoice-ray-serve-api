@@ -6,6 +6,7 @@ with zero temp files, zero subprocesses, and gapless continuous codec state.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import struct
@@ -13,7 +14,6 @@ from typing import Any
 
 import av
 import numpy as np
-import torch
 
 from cosyvoice_api.audio.decoder import AudioProcessingError
 from cosyvoice_api.audio.formats import AudioFormat
@@ -22,26 +22,39 @@ logger = logging.getLogger(__name__)
 
 
 def validate_audio_tensor(audio_tensor: Any) -> bool:
-    """Return True if ``audio_tensor`` is a non-empty, finite torch.Tensor."""
-    if not isinstance(audio_tensor, torch.Tensor):
-        logger.warning("Invalid audio output: expected torch.Tensor, got %s", type(audio_tensor))
+    """Return True if ``audio_tensor`` is a non-empty, finite array/tensor."""
+    if hasattr(audio_tensor, "detach"):
+        try:
+            arr = np.asarray(audio_tensor.detach().cpu().float().numpy())
+        except Exception as exc:
+            logger.warning("Invalid audio output tensor conversion failed: %s", exc)
+            return False
+    elif isinstance(audio_tensor, np.ndarray):
+        arr = audio_tensor
+    else:
+        logger.warning("Invalid audio output: unexpected type %s", type(audio_tensor))
         return False
-    if audio_tensor.numel() == 0:
+
+    if arr.size == 0:
         logger.warning("Invalid audio output: empty tensor")
         return False
-    if torch.isnan(audio_tensor).any() or torch.isinf(audio_tensor).any():
+    if not np.isfinite(arr).all():
         logger.warning("Invalid audio output: contains NaN or Inf")
         return False
     return True
 
 
 def normalize_audio_array(samples: np.ndarray) -> np.ndarray:
-    """Peak-normalize float32 mono samples to [-1, 1] without amplifying silence."""
+    """Safely limit mono float32 samples into [-1, 1] without amplifying quiet pauses.
+
+    If ``peak > 1.0``, attenuates proportionally so transients do not hard-clip;
+    peaks already within ``[-1, 1]`` are preserved verbatim to keep continuous gain across chunks.
+    """
     arr = np.asarray(samples, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.reshape(-1)
     peak = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
-    if peak > 1e-6:
+    if peak > 1.0:
         arr = arr / peak
     return np.ascontiguousarray(np.clip(arr, -1.0, 1.0), dtype=np.float32)
 
@@ -151,6 +164,17 @@ class StreamingAudioEncoder:
                 aac_bitrate=aac_bitrate,
             )
 
+    @property
+    def output_sample_rate(self) -> int:
+        """Actual encoded output sample rate (48000 Hz for Opus, otherwise source sample_rate)."""
+        return self._target_rate
+
+    def __enter__(self) -> StreamingAudioEncoder:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def _init_pyav_encoder(
         self,
         *,
@@ -173,8 +197,14 @@ class StreamingAudioEncoder:
         # Non-seekable sink yields incremental bytes on every chunk; seekable BytesIO allows
         # final container metadata updates (e.g. FLAC MD5/sample count) for buffered responses.
         self._sink = _DrainableStreamBuffer() if streaming else io.BytesIO()
+        open_options: dict[str, str] | None = None
+        if streaming and fmt == AudioFormat.OPUS:
+            # Flush Ogg pages every 40ms instead of FFmpeg's default 1s page buffer.
+            open_options = {"page_duration": "40000", "flush_packets": "1"}
+
+        container: av.container.OutputContainer | None = None
         try:
-            container = av.open(self._sink, mode="w", format=mux_fmt)
+            container = av.open(self._sink, mode="w", format=mux_fmt, options=open_options)
             stream = container.add_stream(codec_name, rate=target_rate, layout="mono")
             if not isinstance(stream, av.audio.stream.AudioStream):
                 raise AudioProcessingError(f"Expected AudioStream for codec '{codec_name}'.")
@@ -194,6 +224,9 @@ class StreamingAudioEncoder:
                 rate=target_rate,
             )
         except Exception as exc:
+            if container is not None:
+                with contextlib.suppress(Exception):
+                    container.close()
             raise AudioProcessingError(
                 f"Failed to initialize PyAV encoder for format '{fmt.value}': {exc}"
             ) from exc
@@ -249,7 +282,7 @@ class StreamingAudioEncoder:
         return b""
 
     def finalize(self) -> bytes:
-        """Flush buffered codec frames and return remaining bytes."""
+        """Flush buffered codec frames, close native resources, and return remaining bytes."""
         if self._closed:
             return b""
         self._closed = True
@@ -280,7 +313,9 @@ class StreamingAudioEncoder:
             for packet in self._stream.encode(None):
                 self._container.mux(packet)
             self._container.close()
+            self._container = None
         except Exception as exc:
+            self.close()
             raise AudioProcessingError(
                 f"PyAV finalization failed for format '{self.fmt.value}': {exc}"
             ) from exc
@@ -289,6 +324,16 @@ class StreamingAudioEncoder:
             return self._sink.drain()
         assert isinstance(self._sink, io.BytesIO)
         return self._sink.getvalue()
+
+    def close(self) -> None:
+        """Release underlying native PyAV container resources cleanly (idempotent)."""
+        self._closed = True
+        self._buffered_pcm.clear()
+        if self._container is not None:
+            container = self._container
+            self._container = None
+            with contextlib.suppress(Exception):
+                container.close()
 
 
 def encode_audio_buffered(
@@ -301,14 +346,14 @@ def encode_audio_buffered(
     aac_bitrate: int = 128_000,
 ) -> bytes:
     """Convenience helper encoding a complete mono float32 waveform to bytes in memory."""
-    encoder = StreamingAudioEncoder(
+    with StreamingAudioEncoder(
         fmt,
         sample_rate=sample_rate,
         streaming=False,
         mp3_bitrate=mp3_bitrate,
         opus_bitrate=opus_bitrate,
         aac_bitrate=aac_bitrate,
-    )
-    head = encoder.encode_chunk(samples)
-    tail = encoder.finalize()
-    return head + tail
+    ) as encoder:
+        head = encoder.encode_chunk(samples)
+        tail = encoder.finalize()
+        return head + tail

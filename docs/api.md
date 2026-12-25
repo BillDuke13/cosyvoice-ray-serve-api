@@ -2,9 +2,9 @@
 
 All endpoints live under `/v1` (plus `/metrics` and FastAPI's `/docs` / `/openapi.json`).
 
-- **Base URL**: `http://<host>:<SERVE_PORT>` (`8000` locally, `9998` in Docker)
-- **Authentication**: Optional. When `COSYVOICE_API_KEYS` is set (comma-separated), send `Authorization: Bearer <key>` on `/v1/audio/*`, `/v1/tts/*`, `/v1/voices`, `/v1/models`, and `/v1/config` (or `?api_key=<key>` for WebSocket). `/v1/health`, `/v1/ready`, and `/metrics` remain unauthenticated for probes.
-- **Request Tracing**: Pass an optional `X-Request-ID` header; every response echoes `X-Request-ID`.
+- **Base URL**: `http://<host>:<SERVE_PORT>` (`8000` by default locally and in Docker)
+- **Authentication**: Optional. When `COSYVOICE_API_KEYS` is set (comma-separated), send `Authorization: Bearer <key>` on `/v1/audio/*`, `/v1/tts/*`, `/v1/voices`, `/v1/models`, and `/v1/config` (WebSocket also supports `Sec-WebSocket-Protocol: bearer.<key>` or `?api_key=<key>`, plus `Origin` checks when `CORS_ALLOW_ORIGINS` is restricted). `/v1/health`, `/v1/ready`, and `/metrics` remain unauthenticated for probes.
+- **Request Tracing**: Pass an optional `X-Request-ID` header (`[A-Za-z0-9._-]{1,128}`); every response (including `413`/`500` errors) echoes `X-Request-ID`.
 - **Supported Audio Formats (`response_format`)**:
   - `mp3` (`audio/mpeg`, continuous LAME stream)
   - `wav` (`audio/wav`, 24 kHz mono PCM-16; streaming uses RIFF unknown-length header `0xFFFFFFFF`)

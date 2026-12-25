@@ -88,8 +88,8 @@ class CausalConditionalCFM(nn.Module):
         cond: torch.Tensor,
         streaming: bool = False,
     ) -> torch.Tensor:
-        z = self._get_noise(mu.size(2), mu.device, mu.dtype) * temperature
-        t_span = torch.linspace(0.0, 1.0, n_timesteps + 1, device=mu.device, dtype=mu.dtype)
+        z = self._get_noise(mu.size(2), mu.device, torch.float32) * temperature
+        t_span = torch.linspace(0.0, 1.0, n_timesteps + 1, device=mu.device, dtype=torch.float32)
         if self.t_scheduler == "cosine":
             t_span = 1.0 - torch.cos(t_span * 0.5 * torch.pi)
         return self._solve_euler(
@@ -113,11 +113,12 @@ class CausalConditionalCFM(nn.Module):
         cond: torch.Tensor,
         streaming: bool = False,
     ) -> torch.Tensor:
+        x_fp32 = x.float()
         t = t_span[0].unsqueeze(0)
         dt = t_span[1] - t_span[0]
         dtype = spks.dtype
-        device = x.device
-        seq_len = x.size(2)
+        device = x_fp32.device
+        seq_len = x_fp32.size(2)
 
         x_in = torch.zeros((2, 80, seq_len), device=device, dtype=dtype)
         mask_in = torch.zeros((2, 1, seq_len), device=device, dtype=dtype)
@@ -127,10 +128,10 @@ class CausalConditionalCFM(nn.Module):
         cond_in = torch.zeros((2, 80, seq_len), device=device, dtype=dtype)
 
         for step in range(1, len(t_span)):
-            x_in[:] = x
+            x_in[:] = x_fp32.to(dtype)
             mask_in[:] = mask
             mu_in[0] = mu
-            t_in[:] = t
+            t_in[:] = t.to(dtype)
             spks_in[0] = spks
             cond_in[0] = cond
 
@@ -142,17 +143,17 @@ class CausalConditionalCFM(nn.Module):
                 spks_in,
                 cond_in,
                 streaming=streaming,
-            )
-            cond_pred, uncond_pred = torch.split(dphi_dt, [x.size(0), x.size(0)], dim=0)
+            ).float()
+            cond_pred, uncond_pred = torch.split(dphi_dt, [x_fp32.size(0), x_fp32.size(0)], dim=0)
             guided = (
                 1.0 + self.inference_cfg_rate
             ) * cond_pred - self.inference_cfg_rate * uncond_pred
-            x = x + dt * guided
+            x_fp32 = x_fp32 + dt * guided
             t = t + dt
             if step < len(t_span) - 1:
                 dt = t_span[step + 1] - t
 
-        return x.float()
+        return x_fp32
 
 
 class CausalMaskedDiffWithDiT(nn.Module):
@@ -213,7 +214,8 @@ class CausalMaskedDiffWithDiT(nn.Module):
         if token.shape[0] != 1:
             raise ValueError(f"Expected batch size 1, got {token.shape[0]}.")
 
-        spk = self.spk_embed_affine_layer(F.normalize(embedding, dim=1))
+        weight_dtype = self.spk_embed_affine_layer.weight.dtype
+        spk = self.spk_embed_affine_layer(F.normalize(embedding.float(), dim=1).to(weight_dtype))
         combined_tokens = torch.cat([prompt_token, token], dim=1)
         combined_len = prompt_token_len + token_len
         token_mask = (~make_pad_mask(combined_len)).unsqueeze(-1).to(spk.dtype)

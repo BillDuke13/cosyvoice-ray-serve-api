@@ -19,21 +19,27 @@ from cosyvoice_api.models.cosyvoice3.features import (
 logger = logging.getLogger(__name__)
 
 
-def _create_session(model_path: Path, *, prefer_cuda: bool) -> ort.InferenceSession:
+def _create_session(
+    model_path: Path,
+    *,
+    prefer_cuda: bool,
+    cuda_device_id: int = 0,
+) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.intra_op_num_threads = 1
 
     available = set(ort.get_available_providers())
-    providers: list[str] = []
-    if prefer_cuda and "CUDAExecutionProvider" in available:
-        providers.append("CUDAExecutionProvider")
+    providers: list[str | tuple[str, dict[str, Any]]] = []
+    use_cuda = prefer_cuda and "CUDAExecutionProvider" in available
+    if use_cuda:
+        providers.append(("CUDAExecutionProvider", {"device_id": cuda_device_id}))
     providers.append("CPUExecutionProvider")
 
     try:
         return ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
     except Exception as exc:
-        if "CUDAExecutionProvider" in providers:
+        if use_cuda:
             logger.warning(
                 "ONNX Runtime CUDA provider failed for %s (%s); falling back to CPU.",
                 model_path.name,
@@ -56,9 +62,14 @@ class CosyVoice3OnnxFrontend:
         campplus_path: Path,
         speech_tokenizer_path: Path,
         use_cuda: bool = False,
+        cuda_device_id: int = 0,
     ) -> None:
         self._campplus = _create_session(campplus_path, prefer_cuda=False)
-        self._speech_tokenizer = _create_session(speech_tokenizer_path, prefer_cuda=use_cuda)
+        self._speech_tokenizer = _create_session(
+            speech_tokenizer_path,
+            prefer_cuda=use_cuda,
+            cuda_device_id=cuda_device_id,
+        )
         self._campplus_input_name: str = self._campplus.get_inputs()[0].name
         st_inputs = self._speech_tokenizer.get_inputs()
         self._st_feat_name: str = st_inputs[0].name

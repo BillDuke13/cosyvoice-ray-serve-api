@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -22,11 +23,20 @@ from cosyvoice_api.observability import request_id_var
 from cosyvoice_api.serve.client import WorkerClient
 from cosyvoice_api.voices.store import InvalidVoiceIdError, VoiceNotFoundError, VoiceStore
 
+MAX_TEXT_CHARS = 10_000
+MAX_REFERENCE_TEXT_CHARS = 2000
+MAX_SEED = 2**31 - 1
 
-def _validate_non_empty(value: str, field_name: str) -> str:
+
+def _validate_text(value: str, field_name: str, *, max_length: int) -> str:
     cleaned = value.strip()
     if not cleaned:
         raise HTTPException(status_code=400, detail=f"Field '{field_name}' must not be blank.")
+    if len(cleaned) > max_length:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Field '{field_name}' exceeds maximum length of {max_length} characters.",
+        )
     return cleaned
 
 
@@ -37,6 +47,15 @@ def _validate_speed(speed: float) -> float:
             detail=f"Field 'speed' must be between {MIN_TTS_SPEED:g} and {MAX_TTS_SPEED:g}.",
         )
     return speed
+
+
+def _validate_seed(seed: int | None) -> int | None:
+    if seed is not None and not (0 <= seed <= MAX_SEED):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Field 'seed' must be between 0 and {MAX_SEED}.",
+        )
+    return seed
 
 
 def build_tts_router(
@@ -58,22 +77,28 @@ def build_tts_router(
         stream: Annotated[bool, Form()] = False,
         seed: Annotated[int | None, Form()] = None,
     ) -> Response:
-        cleaned_text = _validate_non_empty(text, "text")
-        cleaned_ref_text = _validate_non_empty(reference_text, "reference_text")
+        cleaned_text = _validate_text(text, "text", max_length=MAX_TEXT_CHARS)
+        cleaned_ref_text = _validate_text(
+            reference_text, "reference_text", max_length=MAX_REFERENCE_TEXT_CHARS
+        )
         validated_speed = _validate_speed(speed)
+        validated_seed = _validate_seed(seed)
         raw_audio = await read_upload_bounded(
             reference_audio,
             max_bytes=settings.audio.max_reference_audio_bytes,
             field_name="reference_audio",
         )
+        reference = await asyncio.to_thread(
+            make_inline_reference, raw_audio, prompt_text=cleaned_ref_text
+        )
         synth_req = SynthesisRequest(
             mode=SynthesisMode.ZERO_SHOT,
             text=cleaned_text,
-            reference=make_inline_reference(raw_audio, prompt_text=cleaned_ref_text),
+            reference=reference,
             prompt_text=format_prompt_text(cleaned_ref_text),
             speed=validated_speed,
             stream=stream,
-            seed=seed,
+            seed=validated_seed,
             request_id=request_id_var.get(),
         )
         return await build_synthesis_http_response(
@@ -93,20 +118,22 @@ def build_tts_router(
         stream: Annotated[bool, Form()] = False,
         seed: Annotated[int | None, Form()] = None,
     ) -> Response:
-        cleaned_text = _validate_non_empty(text, "text")
+        cleaned_text = _validate_text(text, "text", max_length=MAX_TEXT_CHARS)
         validated_speed = _validate_speed(speed)
+        validated_seed = _validate_seed(seed)
         raw_audio = await read_upload_bounded(
             reference_audio,
             max_bytes=settings.audio.max_reference_audio_bytes,
             field_name="reference_audio",
         )
+        reference = await asyncio.to_thread(make_inline_reference, raw_audio)
         synth_req = SynthesisRequest(
             mode=SynthesisMode.CROSS_LINGUAL,
-            text=format_prompt_text(cleaned_text),
-            reference=make_inline_reference(raw_audio),
+            text=cleaned_text,
+            reference=reference,
             speed=validated_speed,
             stream=stream,
-            seed=seed,
+            seed=validated_seed,
             request_id=request_id_var.get(),
         )
         return await build_synthesis_http_response(
@@ -120,7 +147,7 @@ def build_tts_router(
     @router.post("/instruct")
     async def tts_instruct(payload: InstructTTSRequest) -> Response:
         try:
-            _, reference = voice_store.resolve_reference(payload.voice)
+            _, reference = await asyncio.to_thread(voice_store.resolve_reference, payload.voice)
         except InvalidVoiceIdError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except VoiceNotFoundError as exc:
@@ -165,10 +192,10 @@ def build_tts_router(
                 max_bytes=settings.audio.max_reference_audio_bytes,
                 field_name="reference_audio",
             )
-            reference = make_inline_reference(ref_bytes)
+            reference = await asyncio.to_thread(make_inline_reference, ref_bytes)
         else:
             try:
-                _, reference = voice_store.resolve_reference(voice)
+                _, reference = await asyncio.to_thread(voice_store.resolve_reference, voice)
             except InvalidVoiceIdError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             except VoiceNotFoundError as exc:

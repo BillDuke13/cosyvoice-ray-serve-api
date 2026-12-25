@@ -85,6 +85,9 @@ class FakeEngine:
         self.closed = True
         self._loaded = False
 
+    def resize_speaker_cache(self, maxsize: int) -> None:
+        self._cache_maxsize = maxsize
+
     def evict_voice_cache(self, voice_id: str) -> int:
         self.evicted_voices.append(voice_id)
         return 1
@@ -101,6 +104,7 @@ class FakeEngine:
             sample_rate=24000,
             loaded=self._loaded,
             speaker_cache_entries=1,
+            speaker_cache_maxsize=getattr(self, "_cache_maxsize", 64),
             speaker_cache_hits=3,
             speaker_cache_misses=1,
         )
@@ -164,14 +168,15 @@ def make_test_settings(
     llm_variant: Any = "rl",
 ) -> Settings:
     settings = Settings(
-        COSYVOICE_ROOT_DIR=tmp_path,
-        CORS_ALLOW_ORIGINS=cors_allow_origins,
-        COSYVOICE_API_KEYS=api_keys,
+        root_dir=tmp_path,
+        cors_allow_origins=cors_allow_origins,
+        api_keys=api_keys,
         model=ModelSettings(llm_variant=llm_variant),
         audio=AudioSettings(max_reference_audio_bytes=max_ref_bytes),
         ingress=IngressSettings(),
         worker=WorkerSettings(min_replicas=worker_min_replicas, num_gpus=0.0),
     )
     settings.ensure_runtime_dirs()
+    settings.builtin_voices_dir.mkdir(parents=True, exist_ok=True)
     (settings.builtin_voices_dir / "qwen.wav").write_bytes(make_wav_bytes(duration_s=0.5))
     return settings

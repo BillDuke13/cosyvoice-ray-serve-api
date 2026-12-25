@@ -22,8 +22,13 @@ def build_app(settings: Settings | None = None) -> Any:
 
 def build_app_from_args(args: dict[str, Any] | None = None) -> Any:
     """Ray Serve ``import_path`` application builder supporting ``serve_config.yaml`` args."""
-    _ = args
-    return build_app()
+    if not args:
+        return build_app()
+    settings = Settings.model_validate(args)
+    return build_app(settings)
 
 
-app = build_app()
+def __getattr__(name: str) -> Any:
+    if name == "app":
+        return build_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

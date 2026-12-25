@@ -42,8 +42,18 @@ def test_dual_hub_downloader_rl_variant_and_hf_to_modelscope_fallback(tmp_path: 
 
     settings = ModelSettings(model_source="auto", llm_variant="rl")
 
-    def fake_ms_download(_model_id: str, local_dir: str, revision: str) -> None:
+    def fake_ms_download(
+        _model_id: str,
+        local_dir: str,
+        revision: str,
+        *,
+        allow_patterns: list[str] | None = None,
+    ) -> None:
         assert revision == "master"
+        assert allow_patterns is not None
+        assert "CosyVoice-BlankEN/vocab.json" in allow_patterns
+        assert "CosyVoice-BlankEN/merges.txt" in allow_patterns
+        assert "CosyVoice-BlankEN/model.safetensors" not in allow_patterns
         _populate_model_dir(Path(local_dir), llm_variant="rl")
 
     with (

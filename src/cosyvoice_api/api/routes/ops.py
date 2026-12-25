@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Literal
 
+import structlog
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse, Response
 
@@ -16,6 +18,8 @@ from cosyvoice_api.config import Settings
 from cosyvoice_api.observability import render_prometheus_metrics
 from cosyvoice_api.serve.client import WorkerClient
 from cosyvoice_api.voices.store import VoiceStore
+
+logger = structlog.get_logger(__name__)
 
 
 def _utc_iso() -> str:
@@ -40,6 +44,7 @@ def build_ops_router(
         try:
             status_map = await worker.health()
         except Exception as exc:
+            logger.warning("worker_readiness_check_failed", error=str(exc))
             body = ReadyResponse(
                 status="unhealthy",
                 worker_ready=False,
@@ -48,10 +53,7 @@ def build_ops_router(
                 precision=settings.model.precision,
                 timestamp=_utc_iso(),
             )
-            return JSONResponse(
-                content={**body.model_dump(), "detail": str(exc)},
-                status_code=503,
-            )
+            return JSONResponse(content=body.model_dump(), status_code=503)
 
         is_ready = bool(status_map.get("ready", False))
         state = str(status_map.get("state", "unhealthy"))
@@ -76,14 +78,15 @@ def build_ops_router(
     @router.get("/v1/config", response_model=ConfigResponse, dependencies=[auth_dep])
     async def get_config() -> ConfigResponse:
         info = await worker.info()
-        voices = [v.voice_id for v in voice_store.list_voices()]
+        records = await asyncio.to_thread(voice_store.list_voices)
+        voices = [v.voice_id for v in records]
         return ConfigResponse(
             version=__version__,
             engine_name=info.engine_name,
             model_family=info.model_family,
             model_id=info.model_id,
             model_variant=info.model_variant,
-            model_source=settings.model.model_source,
+            model_source=str(info.extra.get("model_source", settings.model.model_source)),
             device=info.device,
             precision=info.precision,
             sample_rate=info.sample_rate,
@@ -95,7 +98,7 @@ def build_ops_router(
                 "entries": info.speaker_cache_entries,
                 "hits": info.speaker_cache_hits,
                 "misses": info.speaker_cache_misses,
-                "maxsize": settings.model.speaker_cache_size,
+                "maxsize": info.speaker_cache_maxsize,
             },
             topology={
                 "architecture": "decoupled-ingress-worker",
@@ -106,7 +109,8 @@ def build_ops_router(
                 "worker_replicas": {
                     "min": settings.worker.min_replicas,
                     "max": settings.worker.max_replicas,
-                    "scale_to_zero": settings.worker.min_replicas == 0,
+                    "scale_to_zero": settings.worker.min_replicas == 0
+                    or bool(info.extra.get("scaled_to_zero", False)),
                     "num_gpus": settings.worker.num_gpus,
                 },
             },

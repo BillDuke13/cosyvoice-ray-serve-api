@@ -45,7 +45,9 @@ def configure_torch_cuda() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.enabled = True
-    torch.backends.cudnn.benchmark = True
+    # Disable cuDNN exhaustive benchmarking on variable-length speech Conv1d tensors to avoid
+    # first-hit latency spikes and inconsistent causal chunk kernels.
+    torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = False
 
     logger.info("PyTorch %s | CUDA devices: %d", torch.__version__, torch.cuda.device_count())
@@ -124,7 +126,7 @@ class CosyVoice3Engine:
         """Download weights if missing, initialize CosyVoice 3.0 pipeline, and warm device."""
         configure_cuda_environment()
         configure_torch_cuda()
-        self.settings.ensure_runtime_dirs()
+        self.settings.ensure_runtime_dirs(include_models=True, include_voices=False)
         self._device_str = self.select_device()
 
         local_dir = ensure_model_downloaded(self.settings.model_dir, self.settings.model)
@@ -188,6 +190,7 @@ class CosyVoice3Engine:
             sample_rate=self.sample_rate,
             loaded=self.is_loaded,
             speaker_cache_entries=stats.entries,
+            speaker_cache_maxsize=stats.maxsize,
             speaker_cache_hits=stats.hits,
             speaker_cache_misses=stats.misses,
             extra={
@@ -245,9 +248,10 @@ class CosyVoice3Engine:
             arr = tensor.detach().cpu().float().numpy()
             if arr.ndim > 1:
                 arr = arr.reshape(-1)
-            normalized = normalize_audio_array(arr)
+            # Preserve continuous causal chunk gain without per-chunk peak boosting.
+            clipped = np.ascontiguousarray(np.clip(arr, -1.0, 1.0), dtype=np.float32)
             yield AudioChunk(
-                samples=normalized,
+                samples=clipped,
                 sample_rate=sample_rate,
                 chunk_index=emitted,
                 is_final=False,
@@ -320,7 +324,7 @@ class CosyVoice3Engine:
             yield from self._yield_validated_chunks(raw_iter, sample_rate=pipeline.cfg.sample_rate)
             return
 
-        # Buffered mode: concatenate all valid chunks into one final AudioChunk
+        # Buffered mode: concatenate all segments first, then apply safe peak limiting once.
         parts: list[np.ndarray] = [
             chunk.samples
             for chunk in self._yield_validated_chunks(
@@ -328,6 +332,7 @@ class CosyVoice3Engine:
             )
         ]
         combined = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        combined = normalize_audio_array(combined)
         yield AudioChunk(
             samples=combined,
             sample_rate=pipeline.cfg.sample_rate,

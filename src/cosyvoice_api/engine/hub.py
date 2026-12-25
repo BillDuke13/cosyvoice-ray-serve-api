@@ -18,6 +18,9 @@ BASE_REQUIRED_FILES: tuple[str, ...] = (
     "campplus.onnx",
     "speech_tokenizer_v3.onnx",
     "CosyVoice-BlankEN/config.json",
+    "CosyVoice-BlankEN/vocab.json",
+    "CosyVoice-BlankEN/merges.txt",
+    "CosyVoice-BlankEN/tokenizer_config.json",
 )
 
 
@@ -32,7 +35,13 @@ def model_files_present(model_dir: Path, *, llm_variant: str = "rl") -> bool:
     return all((model_dir / rel).exists() for rel in required_model_files(llm_variant))
 
 
-def _download_from_huggingface(model_id: str, local_dir: Path, revision: str) -> None:
+def _download_from_huggingface(
+    model_id: str,
+    local_dir: Path,
+    revision: str,
+    *,
+    allow_patterns: list[str] | None = None,
+) -> None:
     from huggingface_hub import snapshot_download
 
     logger.info(
@@ -45,10 +54,17 @@ def _download_from_huggingface(model_id: str, local_dir: Path, revision: str) ->
         repo_id=model_id,
         local_dir=str(local_dir),
         revision=revision,
+        allow_patterns=allow_patterns,
     )
 
 
-def _download_from_modelscope(model_id: str, local_dir: Path, revision: str) -> None:
+def _download_from_modelscope(
+    model_id: str,
+    local_dir: Path,
+    revision: str,
+    *,
+    allow_patterns: list[str] | None = None,
+) -> None:
     from modelscope import snapshot_download
 
     logger.info(
@@ -61,6 +77,7 @@ def _download_from_modelscope(model_id: str, local_dir: Path, revision: str) -> 
         model_id,
         local_dir=str(local_dir),
         revision=revision,
+        allow_patterns=allow_patterns,
     )
 
 
@@ -76,6 +93,12 @@ def ensure_model_downloaded(model_dir: Path, model_settings: ModelSettings) -> P
 
     model_dir.parent.mkdir(parents=True, exist_ok=True)
     lock_path = model_dir.parent / f".{model_dir.name}.download.lock"
+    patterns = list(required_model_files(variant))
+    # Fetch optional tokenizer metadata while skipping unused 1 GB BlankEN safetensors.
+    patterns.extend(
+        ["CosyVoice-BlankEN/tokenizer.json", "CosyVoice-BlankEN/special_tokens_map.json"]
+    )
+
     with FileLock(str(lock_path)):
         if model_files_present(model_dir, llm_variant=variant):
             logger.info("Using local CosyVoice 3.0 weights at %s (variant=%s).", model_dir, variant)
@@ -87,7 +110,10 @@ def ensure_model_downloaded(model_dir: Path, model_settings: ModelSettings) -> P
         if source in {"auto", "huggingface"}:
             try:
                 _download_from_huggingface(
-                    model_settings.model_id, model_dir, model_settings.hf_revision
+                    model_settings.model_id,
+                    model_dir,
+                    model_settings.hf_revision,
+                    allow_patterns=patterns,
                 )
             except Exception as exc:
                 errors.append(("huggingface", exc))
@@ -105,7 +131,10 @@ def ensure_model_downloaded(model_dir: Path, model_settings: ModelSettings) -> P
         }:
             try:
                 _download_from_modelscope(
-                    model_settings.model_id, model_dir, model_settings.modelscope_revision
+                    model_settings.model_id,
+                    model_dir,
+                    model_settings.modelscope_revision,
+                    allow_patterns=patterns,
                 )
             except Exception as exc:
                 errors.append(("modelscope", exc))

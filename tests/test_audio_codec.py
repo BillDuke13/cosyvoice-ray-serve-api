@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import base64
+import struct
 
 import numpy as np
 import pytest
 
 from cosyvoice_api.audio.decoder import (
+    AudioPayloadTooLargeError,
     AudioProcessingError,
     decode_audio_bytes,
     decode_base64_audio,
 )
 from cosyvoice_api.audio.encoder import (
     StreamingAudioEncoder,
+    build_wav_header,
     encode_audio_buffered,
     normalize_audio_array,
 )
@@ -40,16 +43,22 @@ def test_buffered_and_streaming_encode_all_six_formats(fmt: AudioFormat) -> None
     assert len(buffered) > 64
 
     # 2. Continuous multi-chunk streaming encoding (3 chunks of 200ms)
-    enc = StreamingAudioEncoder(fmt, sample_rate=24000, streaming=True)
-    streamed_parts: list[bytes] = []
-    step = len(samples) // 3
-    for idx in range(3):
-        part = enc.encode_chunk(samples[idx * step : (idx + 1) * step])
-        if part:
-            streamed_parts.append(part)
-    tail = enc.finalize()
-    if tail:
-        streamed_parts.append(tail)
+    with StreamingAudioEncoder(fmt, sample_rate=24000, streaming=True) as enc:
+        expected_sr = 48000 if fmt == AudioFormat.OPUS else 24000
+        assert enc.output_sample_rate == expected_sr
+        streamed_parts: list[bytes] = []
+        step = len(samples) // 3
+        incremental_non_empty = 0
+        for idx in range(3):
+            part = enc.encode_chunk(samples[idx * step : (idx + 1) * step])
+            if part:
+                streamed_parts.append(part)
+                incremental_non_empty += 1
+        # Real-time streaming (including Opus via Ogg page_duration) must emit before finalize()
+        assert incremental_non_empty >= 2
+        tail = enc.finalize()
+        if tail:
+            streamed_parts.append(tail)
     streamed = b"".join(streamed_parts)
     assert len(streamed) > 64
 
@@ -65,7 +74,7 @@ def test_buffered_and_streaming_encode_all_six_formats(fmt: AudioFormat) -> None
         assert float(np.max(np.abs(decoded_buf))) > 0.05
 
 
-def test_decode_audio_bytes_resamples_caps_duration_and_rejects_corrupt() -> None:
+def test_decode_audio_bytes_resamples_caps_duration_and_rejects_bad_inputs() -> None:
     wav_48k = make_wav_bytes(duration_s=2.0, sample_rate=48000, freq_hz=300.0)
     wav_16k, wav_24k = decode_audio_bytes(
         wav_48k, max_duration_s=1.0, target_sample_rates=(16000, 24000)
@@ -81,23 +90,39 @@ def test_decode_audio_bytes_resamples_caps_duration_and_rejects_corrupt() -> Non
     with pytest.raises(AudioProcessingError):
         decode_audio_bytes(b"not-valid-audio-data-at-all")
 
+    # Reject clips shorter than 0.1s (which would crash Flow/Whisper/Kaldi feature extraction)
+    tiny_wav = make_wav_bytes(duration_s=0.015, sample_rate=16000)
+    with pytest.raises(AudioProcessingError, match="too short"):
+        decode_audio_bytes(tiny_wav)
 
-def test_decode_base64_audio_and_normalization() -> None:
+    # Reject forged extreme sample-rate headers (RAM amplification defense)
+    pcm = struct.pack("<10h", *([0] * 10))
+    forged_low_sr = build_wav_header(sample_rate=100, data_size=len(pcm)) + pcm
+    with pytest.raises(AudioProcessingError, match="sample rate"):
+        decode_audio_bytes(forged_low_sr)
+
+
+def test_decode_base64_audio_and_non_boosting_peak_limiter() -> None:
     wav = make_wav_bytes(duration_s=0.2)
     b64 = base64.b64encode(wav).decode("ascii")
 
     assert decode_base64_audio(b64, max_bytes=len(wav) + 10) == wav
     assert decode_base64_audio(f"data:audio/wav;base64,{b64}", max_bytes=len(wav) + 10) == wav
 
-    with pytest.raises(AudioProcessingError, match="exceeds maximum"):
+    with pytest.raises(AudioPayloadTooLargeError, match="exceeds maximum"):
         decode_base64_audio(b64, max_bytes=16)
 
     with pytest.raises(AudioProcessingError):
         decode_base64_audio("!!!not-base64!!!", max_bytes=1024)
 
-    quiet = np.array([0.25, -0.5, 0.1], dtype=np.float32)
-    normed = normalize_audio_array(quiet)
-    assert pytest.approx(float(np.max(np.abs(normed))), abs=1e-5) == 1.0
+    # Quiet pauses must NOT be amplified (prevents +46 dB noise bursts / chunk clicks)
+    quiet = np.array([0.005, -0.002, 0.001], dtype=np.float32)
+    assert np.allclose(normalize_audio_array(quiet), quiet)
+
+    # Over-unity peaks are safely attenuated into [-1, 1]
+    hot = np.array([2.0, -1.0, 0.5], dtype=np.float32)
+    limited = normalize_audio_array(hot)
+    assert pytest.approx(float(np.max(np.abs(limited))), abs=1e-5) == 1.0
 
     silence = np.zeros(10, dtype=np.float32)
     assert np.allclose(normalize_audio_array(silence), silence)

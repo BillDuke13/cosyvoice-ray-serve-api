@@ -39,6 +39,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---------- runtime ----------
 FROM ${CUDA_IMAGE}
 
+ARG APP_UID=10001
+ARG APP_GID=10001
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -70,12 +73,13 @@ ENV RAY_DISABLE_DOCKER_CPU_WARNING=1 \
     RAY_memory_monitor_refresh_ms=5000 \
     RAY_memory_usage_threshold=0.90 \
     RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1 \
-    RAY_enable_gpu_detection=1
+    RAY_enable_gpu_detection=1 \
+    RAY_DASHBOARD_HOST=127.0.0.1
 
-# Application defaults (names match src/cosyvoice_api/config.py).
+# Application defaults (names match src/cosyvoice_api/config.py and serve_config.yaml).
 ENV COSYVOICE_ROOT_DIR=/app \
     SERVE_HOST=0.0.0.0 \
-    SERVE_PORT=9998 \
+    SERVE_PORT=8000 \
     LOG_FORMAT=json \
     LOG_LEVEL=INFO \
     COSYVOICE_MODEL_ID=FunAudioLLM/Fun-CosyVoice3-0.5B-2512 \
@@ -84,7 +88,6 @@ ENV COSYVOICE_ROOT_DIR=/app \
     COSYVOICE_LLM_VARIANT=rl \
     COSYVOICE_PRECISION=auto \
     WORKER_MIN_REPLICAS=1 \
-    WORKER_INITIAL_REPLICAS=1 \
     WORKER_MAX_REPLICAS=4 \
     WORKER_MAX_ONGOING_REQUESTS=4 \
     WORKER_MAX_QUEUED_REQUESTS=20 \
@@ -103,8 +106,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-# Ubuntu 24.04 ships with a built-in `ubuntu` user at UID 1000; allocate a dedicated system user.
-RUN groupadd -r cosyvoice && useradd -r -g cosyvoice -m -d /home/cosyvoice cosyvoice
+# Allocate a deterministic non-root UID/GID (Ubuntu 24.04 already occupies UID 1000 for `ubuntu`).
+RUN groupadd --gid ${APP_GID} cosyvoice \
+    && useradd --uid ${APP_UID} --gid ${APP_GID} --create-home --home-dir /home/cosyvoice --shell /usr/sbin/nologin cosyvoice
 
 WORKDIR /app
 
@@ -112,19 +116,20 @@ WORKDIR /app
 COPY --from=builder /python /python
 COPY --from=builder /app/.venv /app/.venv
 
-COPY --chown=cosyvoice:cosyvoice assets/ /app/assets/
-COPY --chown=cosyvoice:cosyvoice scripts/entrypoint.sh /app/scripts/entrypoint.sh
-COPY --chown=cosyvoice:cosyvoice serve_config.yaml /app/serve_config.yaml
+COPY --chown=${APP_UID}:${APP_GID} assets/ /app/assets/
+COPY --chown=${APP_UID}:${APP_GID} scripts/entrypoint.sh /app/scripts/entrypoint.sh
+COPY --chown=${APP_UID}:${APP_GID} serve_config.yaml /app/serve_config.yaml
 
 RUN mkdir -p /app/tmp/cache /app/logs /app/data/voices /app/pretrained_models /tmp/cuda_cache /home/cosyvoice \
-    && chown -R cosyvoice:cosyvoice /app/tmp /app/logs /app/data /app/pretrained_models /tmp/cuda_cache /home/cosyvoice \
+    && chown -R ${APP_UID}:${APP_GID} /app/tmp /app/logs /app/data /app/pretrained_models /tmp/cuda_cache /home/cosyvoice \
     && chmod +x /app/scripts/entrypoint.sh
 
-EXPOSE 9998 8265 6379 10001
+# Only expose the API port by default; Ray Dashboard (8265) binds to 127.0.0.1 unless overridden.
+EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=15s --start-period=120s --retries=3 \
-    CMD curl -fsS http://localhost:${SERVE_PORT}/v1/ready || exit 1
+    CMD curl -fsS http://127.0.0.1:${SERVE_PORT}/v1/ready || exit 1
 
-USER cosyvoice
+USER ${APP_UID}:${APP_GID}
 
 ENTRYPOINT ["/app/scripts/entrypoint.sh"]

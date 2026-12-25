@@ -11,9 +11,16 @@ import av
 import numpy as np
 import soxr
 
+MIN_SOURCE_SAMPLE_RATE = 4000
+MAX_SOURCE_SAMPLE_RATE = 384000
+
 
 class AudioProcessingError(RuntimeError):
     """Raised when audio decoding, resampling, or encoding fails."""
+
+
+class AudioPayloadTooLargeError(AudioProcessingError):
+    """Raised when an uploaded or inline base64 audio payload exceeds configured byte limits."""
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -39,7 +46,7 @@ def decode_base64_audio(value: str, *, max_bytes: int) -> bytes:
     # Upper-bound check before allocating decoded bytes
     estimated_bytes = (len(b64_data) * 3) // 4
     if estimated_bytes > max_bytes + 4:
-        raise AudioProcessingError(
+        raise AudioPayloadTooLargeError(
             f"Decoded reference audio exceeds maximum allowed size of {max_bytes} bytes."
         )
 
@@ -51,7 +58,7 @@ def decode_base64_audio(value: str, *, max_bytes: int) -> bytes:
     if not raw:
         raise AudioProcessingError("Decoded reference audio is empty.")
     if len(raw) > max_bytes:
-        raise AudioProcessingError(
+        raise AudioPayloadTooLargeError(
             f"Decoded reference audio ({len(raw)} bytes) exceeds maximum size ({max_bytes} bytes)."
         )
     return raw
@@ -61,11 +68,13 @@ def decode_audio_bytes(
     raw_bytes: bytes,
     *,
     max_duration_s: float = 30.0,
+    min_duration_s: float = 0.1,
     target_sample_rates: tuple[int, ...] = (16000, 24000),
 ) -> tuple[np.ndarray, ...]:
     """Decode arbitrary audio container bytes in memory into mono float32 arrays at target rates.
 
-    Enforces ``max_duration_s`` incrementally while decoding so huge inputs cannot exhaust RAM.
+    Enforces ``max_duration_s`` incrementally while decoding, bounds source sample rates against
+    forged-header RAM amplification, and rejects clips shorter than ``min_duration_s``.
     """
     if not raw_bytes:
         raise AudioProcessingError("Audio payload is empty.")
@@ -79,8 +88,11 @@ def decode_audio_bytes(
                 raise AudioProcessingError("No audio stream found in uploaded media.")
             stream = audio_streams[0]
             orig_sr = int(stream.codec_context.sample_rate or 0)
-            if orig_sr <= 0:
-                raise AudioProcessingError("Unable to determine sample rate of reference audio.")
+            if not (MIN_SOURCE_SAMPLE_RATE <= orig_sr <= MAX_SOURCE_SAMPLE_RATE):
+                raise AudioProcessingError(
+                    f"Unsupported reference audio sample rate {orig_sr} Hz "
+                    f"(expected {MIN_SOURCE_SAMPLE_RATE}-{MAX_SOURCE_SAMPLE_RATE} Hz)."
+                )
 
             resampler = av.audio.resampler.AudioResampler(
                 format="fltp", layout="mono", rate=orig_sr
@@ -130,6 +142,12 @@ def decode_audio_bytes(
     waveform = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
     if not np.isfinite(waveform).all():
         raise AudioProcessingError("Decoded audio contains NaN or Inf values.")
+
+    duration_s = waveform.size / float(orig_sr)
+    if duration_s < min_duration_s:
+        raise AudioProcessingError(
+            f"Reference audio is too short ({duration_s:.3f}s); minimum is {min_duration_s:.2f}s."
+        )
 
     outputs: list[np.ndarray] = []
     for target_sr in target_sample_rates:

@@ -79,6 +79,15 @@ def test_text_frontend_helpers_and_ssml_passthrough() -> None:
 
     frontend = CosyVoice3TextFrontend(encode_fn=lambda s: list(s.encode("utf-8")))
     assert spell_out_numbers("I have 3 cats", frontend._inflect) == "I have three cats"
+    # Unicode superscripts and 100-digit sequences must never crash or corrupt text
+    assert "²" in spell_out_numbers("Area is 10m²", frontend._inflect)
+    huge_digits = spell_out_numbers("9" * 80, frontend._inflect)
+    assert "nine" in huge_digits
+
+    # English WeText must NOT emit Chinese for digit-only English input
+    en_norm = frontend.normalize("123", split=True)
+    assert en_norm
+    assert not contains_chinese(en_norm[0])
 
     # Prompt markers must pass through untouched
     prompt = "You are a helpful assistant.<|endofprompt|>Hello 123"
@@ -93,3 +102,15 @@ def test_text_frontend_helpers_and_ssml_passthrough() -> None:
         merge_len=3,
     )
     assert len(chunks) == 2
+
+    # Punctuation-free long English text must still split cleanly under token_max_n
+    long_en = " ".join(["word"] * 120)
+    en_chunks = split_paragraph(
+        long_en,
+        tokenize=lambda s: [0] * len(s.split()),
+        lang="en",
+        token_max_n=30,
+        token_min_n=15,
+        merge_len=5,
+    )
+    assert len(en_chunks) >= 3

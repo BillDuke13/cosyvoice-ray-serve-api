@@ -79,17 +79,19 @@ Built from the ground up for **Python 3.14**, **PyTorch 2.16 (CUDA 13.5)**, **Tr
 ```bash
 docker build -t cosyvoice-ray-serve-api:v1 .
 
-# GPU (requires NVIDIA Container Toolkit)
+# GPU (requires NVIDIA Container Toolkit; container runs as UID/GID 10001)
 docker run -d --gpus all \
-  -p 9998:9998 -p 8265:8265 \
+  -p 8000:8000 \
   -v /path/to/pretrained_models:/app/pretrained_models \
   -v /path/to/voices:/app/data/voices \
   --name cosyvoice \
   cosyvoice-ray-serve-api:v1
 
 # CPU
-docker run -d -p 9998:9998 --name cosyvoice cosyvoice-ray-serve-api:v1
+docker run -d -p 8000:8000 --name cosyvoice cosyvoice-ray-serve-api:v1
 ```
+
+> **Security note**: The Ray Dashboard binds to `127.0.0.1:8265` by default inside the container and is **not** exposed publicly. Never bind port `8265` to a public interface without authentication.
 
 ## Endpoints
 

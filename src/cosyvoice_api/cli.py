@@ -22,6 +22,8 @@ def _configure_cuda_env_before_torch() -> None:
 
 def _install_signal_handlers() -> None:
     def _handle_stop(signum: int, _frame: FrameType | None) -> None:
+        # Restore default handler so a second SIGTERM doesn't interrupt graceful shutdown cleanup.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         raise KeyboardInterrupt(f"Received signal {signum}")
 
     signal.signal(signal.SIGTERM, _handle_stop)
@@ -52,6 +54,7 @@ def _run_standalone_asgi(settings: Settings, host: str, port: int) -> None:
     logger = structlog.get_logger(__name__)
     logger.info("starting_standalone_asgi", host=host, port=port)
 
+    settings.ensure_runtime_dirs(include_models=True, include_voices=True)
     engine = CosyVoice3Engine(settings)
     engine.load()
     try:
@@ -79,8 +82,12 @@ def _run_ray_serve(settings: Settings, host: str, port: int) -> None:
         worker_max_replicas=settings.worker.max_replicas,
     )
 
+    attached_to_existing = bool(os.environ.get("RAY_ADDRESS"))
     if not ray.is_initialized():
-        ray.init()
+        if attached_to_existing:
+            ray.init(address="auto")
+        else:
+            ray.init()
 
     try:
         serve.start(http_options={"host": host, "port": port})
@@ -88,8 +95,12 @@ def _run_ray_serve(settings: Settings, host: str, port: int) -> None:
     except KeyboardInterrupt:
         logger.info("shutdown_signal_received")
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         try:
-            serve.shutdown()  # type: ignore[no-untyped-call]
+            if attached_to_existing:
+                serve.delete("cosyvoice_serve_app")
+            else:
+                serve.shutdown()  # type: ignore[no-untyped-call]
         finally:
             if ray.is_initialized():
                 ray.shutdown()

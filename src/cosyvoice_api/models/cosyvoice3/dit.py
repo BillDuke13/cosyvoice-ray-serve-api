@@ -49,9 +49,7 @@ def build_dit_chunk_mask(
         attn_mask = mask_bool.repeat(1, seq_len, 1)
 
     empty_rows = attn_mask.sum(dim=-1) == 0
-    if bool(empty_rows.any().item()):
-        attn_mask = attn_mask.clone()
-        attn_mask[empty_rows] = True
+    attn_mask = attn_mask | empty_rows.unsqueeze(-1)
     return attn_mask.unsqueeze(1)
 
 
@@ -86,7 +84,7 @@ def apply_rotary_pos_emb(
 
 
 class RotaryEmbedding(nn.Module):
-    """Exact replica of x_transformers.RotaryEmbedding (keeps persistent ``inv_freq`` buffer)."""
+    """Exact replica of x_transformers.RotaryEmbedding (keeps persistent fp32 ``inv_freq``)."""
 
     inv_freq: torch.Tensor
 
@@ -94,6 +92,13 @@ class RotaryEmbedding(nn.Module):
         super().__init__()
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=True)
+
+    def _apply(self, fn: object, recurse: bool = True) -> RotaryEmbedding:
+        # Preserve exact float32 precision for inv_freq even when parent Flow is cast to bf16/fp16.
+        orig_fp32 = self.inv_freq.detach().float().clone()
+        super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]
+        self.inv_freq.data = orig_fp32.to(device=self.inv_freq.device, dtype=torch.float32)
+        return self
 
     def forward_from_seq_len(self, seq_len: int) -> tuple[torch.Tensor, float]:
         positions = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
