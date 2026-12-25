@@ -126,3 +126,46 @@ def test_decode_base64_audio_and_non_boosting_peak_limiter() -> None:
 
     silence = np.zeros(10, dtype=np.float32)
     assert np.allclose(normalize_audio_array(silence), silence)
+
+
+def test_streaming_audio_encoder_concurrent_encode_and_close_thread_safe() -> None:
+    import threading
+
+    chunk = make_sine_wave(duration_s=0.1, sample_rate=24000, freq_hz=440.0)
+    unexpected: list[BaseException] = []
+
+    for _ in range(10):
+        enc = StreamingAudioEncoder(AudioFormat.MP3, sample_rate=24000, streaming=True)
+        barrier = threading.Barrier(2)
+
+        def _encode_loop(
+            encoder: StreamingAudioEncoder = enc, bar: threading.Barrier = barrier
+        ) -> None:
+            bar.wait()
+            for _ in range(5):
+                try:
+                    encoder.encode_chunk(chunk)
+                except AudioProcessingError:
+                    return
+                except BaseException as exc:  # pragma: no cover - regression guard
+                    unexpected.append(exc)
+                    return
+
+        def _close_now(
+            encoder: StreamingAudioEncoder = enc, bar: threading.Barrier = barrier
+        ) -> None:
+            bar.wait()
+            try:
+                encoder.close()
+            except BaseException as exc:  # pragma: no cover - regression guard
+                unexpected.append(exc)
+
+        t1 = threading.Thread(target=_encode_loop)
+        t2 = threading.Thread(target=_close_now)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        enc.close()
+
+    assert unexpected == []

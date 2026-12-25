@@ -114,3 +114,28 @@ def test_text_frontend_helpers_and_ssml_passthrough() -> None:
         merge_len=5,
     )
     assert len(en_chunks) >= 3
+
+
+def test_text_frontend_preserves_bracketed_phoneme_tags() -> None:
+    frontend = CosyVoice3TextFrontend(encode_fn=lambda s: list(s.encode("utf-8")))
+
+    # Direct spell_out_numbers must never expand digits inside [...] tags
+    assert spell_out_numbers("Hello [AY1] world 2", frontend._inflect) == "Hello [AY1] world two"
+
+    # Full English normalization preserves [AY1] while normalizing surrounding numbers
+    en_out = frontend.normalize("Hello [AY1] world 2", split=False)
+    assert len(en_out) == 1
+    assert "[AY1]" in en_out[0]
+    assert "two" in en_out[0].lower()
+
+    # Full Chinese normalization preserves [AY1] while normalizing surrounding numbers
+    zh_out = frontend.normalize("你好 [AY1] 世界 2", split=False)
+    assert len(zh_out) == 1
+    assert "[AY1]" in zh_out[0]
+    assert "二" in zh_out[0]
+
+    # Literal sentinel prefix in user text must never collide with bracket masking
+    collision_out = frontend.normalize("CVPHONEME [UW2] 3", split=False)
+    assert len(collision_out) == 1
+    assert "CVPHONEME" in collision_out[0]
+    assert "[UW2]" in collision_out[0]

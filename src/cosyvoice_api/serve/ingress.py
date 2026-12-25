@@ -28,9 +28,15 @@ class CosyVoiceIngressImpl:
         worker_handle: Any,
         *,
         settings: Settings | None = None,
+        settings_overrides: dict[str, Any] | None = None,
         worker_client: WorkerClient | None = None,
     ) -> None:
-        self.settings = settings or Settings()
+        if settings is not None:
+            self.settings = settings
+        elif settings_overrides:
+            self.settings = Settings.model_validate(settings_overrides)
+        else:
+            self.settings = Settings()
         self.settings.ensure_runtime_dirs(include_models=False, include_voices=True)
         configure_logging(self.settings)
 

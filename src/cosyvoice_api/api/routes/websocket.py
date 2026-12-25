@@ -130,7 +130,9 @@ def build_websocket_router(
             cfg = WebSocketStartConfig.model_validate(init_raw)
         except ValidationError as exc:
             await _send_ws_error(
-                websocket, send_lock, f"Invalid session.start payload: {exc.errors()}"
+                websocket,
+                send_lock,
+                f"Invalid session.start payload: {exc.errors(include_input=False)}",
             )
             await websocket.close(code=1003)
             return

@@ -141,37 +141,39 @@ class RequestContextAndSizeLimitMiddleware:
         try:
             await self.app(scope, _bounded_receive, _send_with_request_id)
         except _PayloadTooLargeError:
-            if not response_started:
-                resp_413 = JSONResponse(
-                    status_code=413,
-                    content={
-                        "error": {
-                            "message": (
-                                f"Request payload exceeds maximum allowed size of "
-                                f"{self.max_body_bytes} bytes."
-                            ),
-                            "type": "payload_too_large",
-                            "code": "413",
-                        }
-                    },
-                    headers={"X-Request-ID": req_id},
-                )
-                await resp_413(scope, receive, send)
+            if response_started:
+                raise
+            resp_413 = JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "message": (
+                            f"Request payload exceeds maximum allowed size of "
+                            f"{self.max_body_bytes} bytes."
+                        ),
+                        "type": "payload_too_large",
+                        "code": "413",
+                    }
+                },
+                headers={"X-Request-ID": req_id},
+            )
+            await resp_413(scope, receive, send)
         except Exception as exc:
             logger.error("unhandled_http_exception", error=str(exc), exc_info=True)
-            if not response_started:
-                resp_500 = JSONResponse(
-                    status_code=500,
-                    content={
-                        "error": {
-                            "message": "Internal server error.",
-                            "type": "server_error",
-                            "code": "500",
-                        }
-                    },
-                    headers={"X-Request-ID": req_id},
-                )
-                await resp_500(scope, receive, send)
+            if response_started:
+                raise
+            resp_500 = JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "message": "Internal server error.",
+                        "type": "server_error",
+                        "code": "500",
+                    }
+                },
+                headers={"X-Request-ID": req_id},
+            )
+            await resp_500(scope, receive, send)
         finally:
             request_id_var.reset(token)
 

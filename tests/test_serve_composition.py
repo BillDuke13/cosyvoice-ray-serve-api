@@ -278,3 +278,178 @@ def test_worker_actor_options_and_serve_config_yaml_and_cli(tmp_path: Path) -> N
     assert args.host == "127.0.0.1"
     assert args.port == 9090
     assert args.standalone_asgi is True
+
+
+def test_ray_worker_client_bistream_preserves_error_and_shuts_down_queue(tmp_path: Path) -> None:
+    """Worker errors mid-bistream must propagate intact and always force-shutdown RayQueue."""
+    from cosyvoice_api.engine.protocol import AudioChunk
+    from tests.conftest import make_sine_wave
+
+    created_queues: list[Any] = []
+
+    class _FakeRayQueue:
+        def __init__(
+            self, *, maxsize: int = 0, actor_options: dict[str, Any] | None = None
+        ) -> None:
+            self.maxsize = maxsize
+            self.actor_options = actor_options
+            self.items: list[Any] = []
+            self.shutdown_force: bool | None = None
+            created_queues.append(self)
+
+        async def put_async(self, item: Any) -> None:
+            self.items.append(item)
+
+        def shutdown(self, *, force: bool = False) -> None:
+            self.shutdown_force = force
+
+    class _FailingResponseGen:
+        def __init__(self) -> None:
+            self.cancelled = False
+            self._yielded = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def __aiter__(self) -> _FailingResponseGen:
+            return self
+
+        async def __anext__(self) -> AudioChunk:
+            if not self._yielded:
+                self._yielded = True
+                return AudioChunk(
+                    samples=make_sine_wave(duration_s=0.05, sample_rate=24000),
+                    sample_rate=24000,
+                    chunk_index=0,
+                )
+            raise RuntimeError("worker exploded mid-bistream")
+
+    response_gen = _FailingResponseGen()
+
+    class _FakeStreamHandle:
+        class _BistreamMethod:
+            def remote(self, request: Any, ray_queue: Any) -> _FailingResponseGen:
+                return response_gen
+
+        bistream = _BistreamMethod()
+
+    class _FakeHandle:
+        app_name = "cosyvoice_serve_app"
+
+        def options(self, *, stream: bool = False) -> _FakeStreamHandle:
+            assert stream is True
+            return _FakeStreamHandle()
+
+    async def _slow_text_chunks() -> Any:
+        yield "delta-1"
+        await asyncio.sleep(10.0)
+
+    ref = ReferenceAudioPayload(
+        raw_bytes=make_wav_bytes(duration_s=0.3),
+        content_sha256="deadbeef",
+        voice_id="qwen",
+    )
+    req = SynthesisRequest(
+        mode=SynthesisMode.BISTREAM,
+        reference=ref,
+        prompt_text="You are a helpful assistant.<|endofprompt|>",
+        stream=True,
+    )
+    client = RayWorkerClient(_FakeHandle())
+
+    async def _run() -> list[AudioChunk]:
+        received: list[AudioChunk] = []
+        with patch("ray.util.queue.Queue", _FakeRayQueue):
+            async for chunk in client.bistream(req, _slow_text_chunks()):
+                received.append(chunk)
+        return received
+
+    with pytest.raises(RuntimeError, match="worker exploded mid-bistream"):
+        asyncio.run(_run())
+
+    assert response_gen.cancelled is True
+    assert len(created_queues) == 1
+    assert created_queues[0].actor_options == {"num_cpus": 0}
+    assert created_queues[0].shutdown_force is True
+
+
+def test_offline_gpu_actor_options_settings_overrides_and_bistream_slow_yield(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from cosyvoice_api.config import Settings, WorkerSettings
+    from cosyvoice_api.serve.application import build_app_from_args
+
+    # 1. Offline serve deploy with RAY_ADDRESS or explicit num_gpus preserves num_gpus
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.delenv("WORKER_NUM_GPUS", raising=False)
+    default_settings = Settings(root_dir=tmp_path)
+    explicit_gpu_settings = Settings(root_dir=tmp_path, worker=WorkerSettings(num_gpus=0.5))
+
+    with (
+        patch("cosyvoice_api.serve.worker.ray.is_initialized", return_value=False),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        # Default local CPU run omits num_gpus
+        assert "num_gpus" not in build_worker_actor_options(default_settings)
+        # Explicit WorkerSettings(num_gpus=0.5) preserves num_gpus
+        assert build_worker_actor_options(explicit_gpu_settings)["num_gpus"] == 0.5
+        # Remote RAY_ADDRESS preserves default num_gpus=1.0 even on CPU head node
+        monkeypatch.setenv("RAY_ADDRESS", "ray://gpu-head:10001")
+        assert build_worker_actor_options(default_settings)["num_gpus"] == 1.0
+
+    # 2. build_app_from_args forwards settings_overrides into bound worker & ingress deployments
+    bound_ingress = build_app_from_args({"api_keys": "arg-secret"})
+    ingress_dep = bound_ingress._bound_deployment
+    assert ingress_dep.init_kwargs["settings_overrides"] == {"api_keys": "arg-secret"}
+    worker_dep = ingress_dep.init_args[0]._bound_deployment
+    assert worker_dep.init_kwargs["settings_overrides"] == {"api_keys": "arg-secret"}
+
+    worker_from_override = CosyVoiceWorkerImpl(
+        settings_overrides={"root_dir": str(tmp_path), "api_keys": "arg-secret"},
+        engine=FakeEngine(),
+    )
+    assert worker_from_override.settings.api_keys_set == frozenset({"arg-secret"})
+
+    # 3. Bistream _text_iter refreshes idle timer AFTER slow yield synthesis
+    class _SlowYieldEngine(FakeEngine):
+        def stream_bistream(self, request: Any, text_chunks: Any, *, stop_event: Any = None) -> Any:
+            collected: list[str] = []
+            for idx, delta in enumerate(text_chunks):
+                collected.append(delta)
+                if idx == 0:
+                    time.sleep(0.18)
+                yield from super().stream_synthesize(request, stop_event=stop_event)
+            self.bistream_texts.append(collected)
+
+    class _GapQueue:
+        def __init__(self) -> None:
+            self._items: list[Any] = ["First ", "_EMPTY_", "Second", None]
+
+        def get(self, block: bool = True, timeout: float | None = None) -> Any:
+            val = self._items.pop(0)
+            if val == "_EMPTY_":
+                raise queue.Empty()
+            return val
+
+    slow_engine = _SlowYieldEngine()
+    slow_worker = CosyVoiceWorkerImpl(settings=make_test_settings(tmp_path), engine=slow_engine)
+    ref = ReferenceAudioPayload(
+        raw_bytes=make_wav_bytes(duration_s=0.3),
+        content_sha256="deadbeef",
+        voice_id="qwen",
+    )
+    req = SynthesisRequest(
+        mode=SynthesisMode.BISTREAM,
+        reference=ref,
+        prompt_text="You are a helpful assistant.<|endofprompt|>",
+        stream=True,
+    )
+
+    async def _run_slow() -> None:
+        chunks = [c async for c in slow_worker.bistream(req, _GapQueue(), idle_timeout_s=0.12)]
+        assert len(chunks) >= 2
+        assert slow_engine.bistream_texts[-1] == ["First ", "Second"]
+
+    asyncio.run(_run_slow())

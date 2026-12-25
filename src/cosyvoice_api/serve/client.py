@@ -403,8 +403,9 @@ class RayWorkerClient:
             except asyncio.CancelledError:
                 raise
             finally:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(ray_queue.put_async(None), timeout=0.5)
+                if not stop_pumping.is_set():
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await asyncio.wait_for(ray_queue.put_async(None), timeout=0.5)
 
         pump_task = asyncio.create_task(_pump_text())
         stream_handle = self._handle.options(stream=True)
@@ -414,10 +415,15 @@ class RayWorkerClient:
                 yield chunk
         finally:
             stop_pumping.set()
-            with contextlib.suppress(Exception):
-                response_gen.cancel()
-            pump_task.cancel()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(pump_task, timeout=1.0)
-            with contextlib.suppress(Exception):
-                ray_queue.shutdown(force=True)
+            try:
+                with contextlib.suppress(Exception):
+                    response_gen.cancel()
+                if not pump_task.done():
+                    pump_task.cancel()
+                done, _ = await asyncio.wait({pump_task}, timeout=1.0)
+                if pump_task in done and not pump_task.cancelled():
+                    with contextlib.suppress(Exception):
+                        pump_task.exception()
+            finally:
+                with contextlib.suppress(Exception):
+                    ray_queue.shutdown(force=True)

@@ -10,6 +10,7 @@ import contextlib
 import io
 import logging
 import struct
+import threading
 from typing import Any
 
 import av
@@ -127,7 +128,7 @@ class _DrainableStreamBuffer(io.RawIOBase):
 
 
 class StreamingAudioEncoder:
-    """Continuous in-memory encoder supporting all 6 AudioFormat targets without temp files."""
+    """Thread-safe continuous in-memory encoder supporting all 6 AudioFormat targets."""
 
     def __init__(
         self,
@@ -142,6 +143,7 @@ class StreamingAudioEncoder:
         self.fmt = fmt
         self.sample_rate = sample_rate
         self.streaming = streaming
+        self._lock = threading.Lock()
         self._closed = False
         self._wav_header_emitted = False
         self._buffered_pcm: bytearray = bytearray()
@@ -231,102 +233,7 @@ class StreamingAudioEncoder:
                 f"Failed to initialize PyAV encoder for format '{fmt.value}': {exc}"
             ) from exc
 
-    def encode_chunk(self, samples: np.ndarray) -> bytes:
-        """Encode a mono float32 chunk and return newly available output bytes."""
-        if self._closed:
-            raise AudioProcessingError("Cannot encode after StreamingAudioEncoder is finalized.")
-        arr = np.asarray(samples, dtype=np.float32)
-        if arr.ndim > 1:
-            arr = arr.reshape(-1)
-        if arr.size == 0:
-            return b""
-
-        if self.fmt == AudioFormat.PCM:
-            return float32_to_pcm16_bytes(arr)
-
-        if self.fmt == AudioFormat.WAV:
-            pcm_bytes = float32_to_pcm16_bytes(arr)
-            if self.streaming:
-                prefix = b""
-                if not self._wav_header_emitted:
-                    prefix = build_wav_header(sample_rate=self.sample_rate, data_size=None)
-                    self._wav_header_emitted = True
-                return prefix + pcm_bytes
-            self._buffered_pcm.extend(pcm_bytes)
-            return b""
-
-        assert self._container is not None
-        assert self._stream is not None
-        assert self._resampler is not None
-
-        try:
-            frame_in = av.AudioFrame.from_ndarray(
-                np.ascontiguousarray(arr[None, :], dtype=np.float32),
-                format="fltp",
-                layout="mono",
-            )
-            frame_in.sample_rate = self.sample_rate
-
-            for resampled_frame in self._resampler.resample(frame_in):
-                resampled_frame.pts = self._pts
-                self._pts += resampled_frame.samples
-                for packet in self._stream.encode(resampled_frame):
-                    self._container.mux(packet)
-        except Exception as exc:
-            raise AudioProcessingError(
-                f"PyAV chunk encoding failed for format '{self.fmt.value}': {exc}"
-            ) from exc
-
-        if isinstance(self._sink, _DrainableStreamBuffer):
-            return self._sink.drain()
-        return b""
-
-    def finalize(self) -> bytes:
-        """Flush buffered codec frames, close native resources, and return remaining bytes."""
-        if self._closed:
-            return b""
-        self._closed = True
-
-        if self.fmt == AudioFormat.PCM:
-            return b""
-
-        if self.fmt == AudioFormat.WAV:
-            if self.streaming:
-                return b""
-            header = build_wav_header(
-                sample_rate=self.sample_rate, data_size=len(self._buffered_pcm)
-            )
-            data = header + bytes(self._buffered_pcm)
-            self._buffered_pcm.clear()
-            return data
-
-        assert self._container is not None
-        assert self._stream is not None
-        assert self._resampler is not None
-
-        try:
-            for flushed_frame in self._resampler.resample(None):
-                flushed_frame.pts = self._pts
-                self._pts += flushed_frame.samples
-                for packet in self._stream.encode(flushed_frame):
-                    self._container.mux(packet)
-            for packet in self._stream.encode(None):
-                self._container.mux(packet)
-            self._container.close()
-            self._container = None
-        except Exception as exc:
-            self.close()
-            raise AudioProcessingError(
-                f"PyAV finalization failed for format '{self.fmt.value}': {exc}"
-            ) from exc
-
-        if isinstance(self._sink, _DrainableStreamBuffer):
-            return self._sink.drain()
-        assert isinstance(self._sink, io.BytesIO)
-        return self._sink.getvalue()
-
-    def close(self) -> None:
-        """Release underlying native PyAV container resources cleanly (idempotent)."""
+    def _close_locked(self) -> None:
         self._closed = True
         self._buffered_pcm.clear()
         if self._container is not None:
@@ -334,6 +241,107 @@ class StreamingAudioEncoder:
             self._container = None
             with contextlib.suppress(Exception):
                 container.close()
+
+    def encode_chunk(self, samples: np.ndarray) -> bytes:
+        """Encode a mono float32 chunk and return newly available output bytes."""
+        with self._lock:
+            if self._closed:
+                raise AudioProcessingError(
+                    "Cannot encode after StreamingAudioEncoder is finalized."
+                )
+            arr = np.asarray(samples, dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.reshape(-1)
+            if arr.size == 0:
+                return b""
+
+            if self.fmt == AudioFormat.PCM:
+                return float32_to_pcm16_bytes(arr)
+
+            if self.fmt == AudioFormat.WAV:
+                pcm_bytes = float32_to_pcm16_bytes(arr)
+                if self.streaming:
+                    prefix = b""
+                    if not self._wav_header_emitted:
+                        prefix = build_wav_header(sample_rate=self.sample_rate, data_size=None)
+                        self._wav_header_emitted = True
+                    return prefix + pcm_bytes
+                self._buffered_pcm.extend(pcm_bytes)
+                return b""
+
+            if self._container is None or self._stream is None or self._resampler is None:
+                raise AudioProcessingError("StreamingAudioEncoder container is closed.")
+
+            try:
+                frame_in = av.AudioFrame.from_ndarray(
+                    np.ascontiguousarray(arr[None, :], dtype=np.float32),
+                    format="fltp",
+                    layout="mono",
+                )
+                frame_in.sample_rate = self.sample_rate
+
+                for resampled_frame in self._resampler.resample(frame_in):
+                    resampled_frame.pts = self._pts
+                    self._pts += resampled_frame.samples
+                    for packet in self._stream.encode(resampled_frame):
+                        self._container.mux(packet)
+            except Exception as exc:
+                raise AudioProcessingError(
+                    f"PyAV chunk encoding failed for format '{self.fmt.value}': {exc}"
+                ) from exc
+
+            if isinstance(self._sink, _DrainableStreamBuffer):
+                return self._sink.drain()
+            return b""
+
+    def finalize(self) -> bytes:
+        """Flush buffered codec frames, close native resources, and return remaining bytes."""
+        with self._lock:
+            if self._closed:
+                return b""
+            self._closed = True
+
+            if self.fmt == AudioFormat.PCM:
+                return b""
+
+            if self.fmt == AudioFormat.WAV:
+                if self.streaming:
+                    return b""
+                header = build_wav_header(
+                    sample_rate=self.sample_rate, data_size=len(self._buffered_pcm)
+                )
+                data = header + bytes(self._buffered_pcm)
+                self._buffered_pcm.clear()
+                return data
+
+            if self._container is None or self._stream is None or self._resampler is None:
+                return b""
+
+            try:
+                for flushed_frame in self._resampler.resample(None):
+                    flushed_frame.pts = self._pts
+                    self._pts += flushed_frame.samples
+                    for packet in self._stream.encode(flushed_frame):
+                        self._container.mux(packet)
+                for packet in self._stream.encode(None):
+                    self._container.mux(packet)
+                self._container.close()
+                self._container = None
+            except Exception as exc:
+                self._close_locked()
+                raise AudioProcessingError(
+                    f"PyAV finalization failed for format '{self.fmt.value}': {exc}"
+                ) from exc
+
+            if isinstance(self._sink, _DrainableStreamBuffer):
+                return self._sink.drain()
+            assert isinstance(self._sink, io.BytesIO)
+            return self._sink.getvalue()
+
+    def close(self) -> None:
+        """Release underlying native PyAV container resources cleanly (idempotent, thread-safe)."""
+        with self._lock:
+            self._close_locked()
 
 
 def encode_audio_buffered(

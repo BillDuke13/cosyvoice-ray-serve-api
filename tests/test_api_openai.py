@@ -199,3 +199,48 @@ def test_bearer_api_key_auth_and_cors(tmp_path: Path) -> None:
     over = small_client.post("/v1/audio/speech", json={"input": "Hi", "ref_audio": big_b64})
     assert over.status_code == 413
     assert over.json()["error"]["type"] == "payload_too_large"
+
+
+def test_streaming_mid_stream_failure_propagates_and_does_not_leak_active_streams(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    import pytest
+
+    from cosyvoice_api.observability import ACTIVE_STREAMS
+
+    baseline = ACTIVE_STREAMS._value.get()
+
+    # 1. Mid-stream worker exception after headers are sent must propagate (not be swallowed)
+    failing_engine = FakeEngine(fail_mid_stream=True)
+    failing_app = create_fastapi_app(
+        worker=LocalWorkerClient(failing_engine),
+        settings=make_test_settings(tmp_path),
+    )
+    failing_client = TestClient(failing_app, raise_server_exceptions=True)
+    with pytest.raises(RuntimeError, match="synthetic mid-stream failure"):
+        failing_client.post(
+            "/v1/audio/speech",
+            json={"input": "Fail mid stream", "response_format": "pcm", "stream": True},
+        )
+    assert ACTIVE_STREAMS._value.get() == baseline
+
+    # 2. Encoder initialization failure inside stream body must also decrement ACTIVE_STREAMS
+    ok_app = create_fastapi_app(
+        worker=LocalWorkerClient(FakeEngine()),
+        settings=make_test_settings(tmp_path),
+    )
+    ok_client = TestClient(ok_app, raise_server_exceptions=True)
+    with (
+        patch(
+            "cosyvoice_api.api.streaming.StreamingAudioEncoder",
+            side_effect=RuntimeError("encoder init boom"),
+        ),
+        pytest.raises(RuntimeError, match="encoder init boom"),
+    ):
+        ok_client.post(
+            "/v1/audio/speech",
+            json={"input": "Fail encoder init", "response_format": "mp3", "stream": True},
+        )
+    assert ACTIVE_STREAMS._value.get() == baseline

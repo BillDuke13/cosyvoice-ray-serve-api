@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request, WebSocket, status
 
@@ -40,13 +41,21 @@ def build_auth_dependency(allowed_keys: frozenset[str]) -> Callable[[Request], N
 
 
 def verify_websocket_origin(websocket: WebSocket, allowed_origins: list[str]) -> bool:
-    """Validate the WebSocket ``Origin`` header when CORS origins are restricted."""
-    if not allowed_origins or "*" in allowed_origins:
+    """Validate the WebSocket ``Origin`` header against configured CORS origins.
+
+    - ``"*"`` allows all origins.
+    - Non-empty allowlist requires an explicit match for browser requests sending ``Origin``.
+    - Empty allowlist (``CORS_ALLOW_ORIGINS=""``) enforces same-origin against ``Host``.
+    """
+    if "*" in allowed_origins:
         return True
     origin = websocket.headers.get("origin")
     if not origin:
         # Non-browser clients (Python/Go/CLI) typically omit the Origin header.
         return True
+    if not allowed_origins:
+        host = (websocket.headers.get("host") or "").strip().lower()
+        return bool(host) and urlsplit(origin).netloc.lower() == host
     return origin in allowed_origins
 
 

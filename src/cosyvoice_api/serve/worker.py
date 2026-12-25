@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import queue as stdlib_queue
 import threading
 import time
@@ -70,7 +71,10 @@ def build_worker_actor_options(settings: Settings) -> dict[str, Any]:
 
     When Ray is initialized, consults ``ray.cluster_resources()`` rather than driver-local
     ``torch.cuda.is_available()`` so CPU-only head nodes deploy GPU workers properly onto
-    GPU worker nodes.
+    GPU worker nodes. Before Ray is initialized (e.g. ``serve deploy`` graph construction),
+    preserves ``settings.worker.num_gpus`` whenever ``RAY_ADDRESS`` is configured or
+    ``num_gpus`` was explicitly set, falling back to local CUDA detection only for default
+    unconfigured local runs.
     """
     options: dict[str, Any] = {"num_cpus": settings.worker.num_cpus}
     if settings.worker.num_gpus <= 0:
@@ -82,8 +86,10 @@ def build_worker_actor_options(settings: Settings) -> dict[str, Any]:
             options["num_gpus"] = settings.worker.num_gpus
         return options
 
-    # Before ray.init() (e.g. `serve deploy` / offline graph construction), honor explicit
-    # WORKER_NUM_GPUS unless local single-node CUDA is confirmed absent.
+    if os.environ.get("RAY_ADDRESS") or "num_gpus" in settings.worker.model_fields_set:
+        options["num_gpus"] = settings.worker.num_gpus
+        return options
+
     try:
         import torch
 
@@ -101,10 +107,16 @@ class CosyVoiceWorkerImpl:
         self,
         *,
         settings: Settings | None = None,
+        settings_overrides: dict[str, Any] | None = None,
         engine: TTSEngine | None = None,
         auto_load: bool = True,
     ) -> None:
-        self.settings = settings or Settings()
+        if settings is not None:
+            self.settings = settings
+        elif settings_overrides:
+            self.settings = Settings.model_validate(settings_overrides)
+        else:
+            self.settings = Settings()
         self.settings.ensure_runtime_dirs(include_models=True, include_voices=False)
         configure_logging(self.settings)
 
@@ -224,6 +236,7 @@ class CosyVoiceWorkerImpl:
                     break
                 if isinstance(item, str) and item:
                     yield item
+                    last_activity = time.monotonic()
 
         def _produce() -> None:
             try:

@@ -236,14 +236,7 @@ async def build_synthesis_http_response(
 
     async def _stream_bytes() -> AsyncIterator[bytes]:
         ACTIVE_STREAMS.inc()
-        encoder = StreamingAudioEncoder(
-            audio_format,
-            sample_rate=initial_sr,
-            streaming=True,
-            mp3_bitrate=settings.audio.mp3_bitrate,
-            opus_bitrate=settings.audio.opus_bitrate,
-            aac_bitrate=settings.audio.aac_bitrate,
-        )
+        encoder: StreamingAudioEncoder | None = None
         total_samples = 0
         sample_rate = initial_sr
         first_chunk_logged = False
@@ -256,6 +249,14 @@ async def build_synthesis_http_response(
                 yield next_chunk
 
         try:
+            encoder = StreamingAudioEncoder(
+                audio_format,
+                sample_rate=initial_sr,
+                streaming=True,
+                mp3_bitrate=settings.audio.mp3_bitrate,
+                opus_bitrate=settings.audio.opus_bitrate,
+                aac_bitrate=settings.audio.aac_bitrate,
+            )
             async for chunk in _iter_all():
                 sample_rate = chunk.sample_rate
                 encoded_part = await asyncio.to_thread(encoder.encode_chunk, chunk.samples)
@@ -320,23 +321,26 @@ async def build_synthesis_http_response(
                 return
             raise
         finally:
-            encoder.close()
-            with contextlib.suppress(Exception):
-                aclose = getattr(chunk_iter, "aclose", None)
-                if callable(aclose):
-                    await aclose()
-            ACTIVE_STREAMS.dec()
-            elapsed = time.perf_counter() - started
-            audio_dur = total_samples / float(sample_rate)
-            REQUESTS_TOTAL.labels(
-                endpoint_label, request.mode.value, audio_format.value, status_label
-            ).inc()
-            REQUEST_DURATION_SECONDS.labels(endpoint_label, request.mode.value, "true").observe(
-                elapsed
-            )
-            if audio_dur > 0:
-                AUDIO_DURATION_SECONDS.labels(request.mode.value).observe(audio_dur)
-                RTF_HISTOGRAM.labels(request.mode.value).observe(elapsed / audio_dur)
+            try:
+                if encoder is not None:
+                    encoder.close()
+                with contextlib.suppress(Exception):
+                    aclose = getattr(chunk_iter, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+            finally:
+                ACTIVE_STREAMS.dec()
+                elapsed = time.perf_counter() - started
+                audio_dur = total_samples / float(sample_rate)
+                REQUESTS_TOTAL.labels(
+                    endpoint_label, request.mode.value, audio_format.value, status_label
+                ).inc()
+                REQUEST_DURATION_SECONDS.labels(endpoint_label, request.mode.value, "true").observe(
+                    elapsed
+                )
+                if audio_dur > 0:
+                    AUDIO_DURATION_SECONDS.labels(request.mode.value).observe(audio_dur)
+                    RTF_HISTOGRAM.labels(request.mode.value).observe(elapsed / audio_dur)
 
     media_type = (
         "text/event-stream" if stream_format == StreamFormat.SSE else audio_format.media_type

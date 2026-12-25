@@ -15,6 +15,45 @@ logger = logging.getLogger(__name__)
 _CHINESE_CHAR_RE = re.compile(r"[\u4e00-\u9fff]+")
 _TRAILING_ZH_COMMA_RE = re.compile(r"[，,、]+$")
 _ONLY_PUNCTUATION_RE = regex.compile(r"^[\p{P}\p{S}]*$")
+_BRACKET_SPAN_RE = re.compile(r"\[[^\[\]]+\]")
+
+
+def _index_to_alpha(index: int) -> str:
+    """Encode a non-negative integer using uppercase ASCII letters (no digits)."""
+    chars: list[str] = []
+    n = index
+    while True:
+        chars.append(chr(ord("A") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
+
+
+def _mask_bracket_spans(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Replace ``[...]`` phoneme/control spans with alphabetic sentinels before TN."""
+    if "[" not in text:
+        return text, []
+
+    prefix = "CVPHONEME"
+    while prefix in text:
+        prefix += "X"
+
+    spans: list[tuple[str, str]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        sentinel = f"{prefix}{_index_to_alpha(len(spans))}END"
+        spans.append((sentinel, match.group(0)))
+        return sentinel
+
+    return _BRACKET_SPAN_RE.sub(_replace, text), spans
+
+
+def _unmask_bracket_spans(text: str, spans: list[tuple[str, str]]) -> str:
+    """Restore masked ``[...]`` phoneme/control spans after text normalization."""
+    for sentinel, original in spans:
+        text = text.replace(sentinel, original)
+    return text
 
 
 def contains_chinese(text: str) -> bool:
@@ -64,7 +103,7 @@ def _safe_number_to_words(digits: str, inflect_engine: inflect.engine) -> str:
         return " ".join(str(inflect_engine.number_to_words(ch)) for ch in digits)
 
 
-def spell_out_numbers(text: str, inflect_engine: inflect.engine) -> str:
+def _spell_out_numbers_plain(text: str, inflect_engine: inflect.engine) -> str:
     parts: list[str] = []
     start: int | None = None
     for idx, ch in enumerate(text):
@@ -79,6 +118,23 @@ def spell_out_numbers(text: str, inflect_engine: inflect.engine) -> str:
     if start is not None:
         parts.append(_safe_number_to_words(text[start:], inflect_engine))
     return "".join(parts)
+
+
+def spell_out_numbers(text: str, inflect_engine: inflect.engine) -> str:
+    """Spell out ASCII integers while leaving bracketed tags like ``[AY1]`` intact."""
+    if "[" not in text:
+        return _spell_out_numbers_plain(text, inflect_engine)
+
+    out: list[str] = []
+    cursor = 0
+    for match in _BRACKET_SPAN_RE.finditer(text):
+        if match.start() > cursor:
+            out.append(_spell_out_numbers_plain(text[cursor : match.start()], inflect_engine))
+        out.append(match.group(0))
+        cursor = match.end()
+    if cursor < len(text):
+        out.append(_spell_out_numbers_plain(text[cursor:], inflect_engine))
+    return "".join(out)
 
 
 def is_only_punctuation(text: str) -> bool:
@@ -217,7 +273,10 @@ class CosyVoice3TextFrontend:
         if not cleaned:
             return []
 
-        if contains_chinese(cleaned):
+        has_chinese = contains_chinese(cleaned)
+        cleaned, masked_spans = _mask_bracket_spans(cleaned)
+
+        if has_chinese:
             if self._zh_normalizer is not None:
                 cleaned = str(self._zh_normalizer.normalize(cleaned))
             cleaned = cleaned.replace("\n", "")
@@ -227,11 +286,13 @@ class CosyVoice3TextFrontend:
             cleaned = cleaned.replace(" - ", "，")
             cleaned = remove_brackets(cleaned)
             cleaned = _TRAILING_ZH_COMMA_RE.sub("。", cleaned)
+            cleaned = _unmask_bracket_spans(cleaned, masked_spans)
             chunks = split_paragraph(cleaned, self._encode, lang="zh") if split else [cleaned]
         else:
             if self._en_normalizer is not None:
                 cleaned = str(self._en_normalizer.normalize(cleaned))
             cleaned = spell_out_numbers(cleaned, self._inflect)
+            cleaned = _unmask_bracket_spans(cleaned, masked_spans)
             chunks = split_paragraph(cleaned, self._encode, lang="en") if split else [cleaned]
 
         return [chunk for chunk in chunks if chunk and not is_only_punctuation(chunk)]

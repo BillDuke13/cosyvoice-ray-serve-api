@@ -140,3 +140,43 @@ def test_websocket_auth_rejection_and_invalid_start_frame(tmp_path: Path) -> Non
         err = ws.receive_json()
         assert err["type"] == "error"
         assert "not found" in err["error"]["message"].lower()
+
+
+def test_websocket_empty_cors_same_origin_and_redacted_validation_error(tmp_path: Path) -> None:
+    settings = make_test_settings(tmp_path, cors_allow_origins="")
+    engine = FakeEngine()
+    client = TestClient(create_fastapi_app(worker=LocalWorkerClient(engine), settings=settings))
+
+    # Empty CORS_ALLOW_ORIGINS rejects cross-origin browser connections with 4403
+    with (
+        pytest.raises(WebSocketDisconnect) as cross_exc,
+        client.websocket_connect(
+            "/v1/audio/speech/stream",
+            headers={"Origin": "https://evil.example"},
+        ),
+    ):
+        pass
+    assert cross_exc.value.code == 4403
+
+    # Same-origin (matching Host: testserver) is allowed and validation errors omit raw input
+    with client.websocket_connect(
+        "/v1/audio/speech/stream",
+        headers={"Origin": "http://testserver"},
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "voice": "qwen",
+                "speed": "INVALID_LARGE_INPUT_SENTINEL",
+            }
+        )
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert "INVALID_LARGE_INPUT_SENTINEL" not in err["error"]["message"]
+
+    # Non-browser clients without Origin header remain allowed
+    with client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({"type": "session.start", "voice": "qwen"})
+        assert ws.receive_json()["type"] == "session.started"
+        ws.send_json({"type": "text.done"})
+        assert ws.receive_json()["type"] == "session.done"
